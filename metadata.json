@@ -1,0 +1,8 @@
+{
+  "name": "easywrite",
+  "description": "A focused writing-progress tracking and story organization workspace for fiction writers with real-time multi-user collaboration and smart completeness calculation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

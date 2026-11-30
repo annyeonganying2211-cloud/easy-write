@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <script>
+      (function() {
+        try {
+          var fetchDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
+          if (fetchDesc && fetchDesc.get && !fetchDesc.set && fetchDesc.configurable) {
+            Object.defineProperty(window, 'fetch', {
+              configurable: true,
+              enumerable: fetchDesc.enumerable,
+              get: fetchDesc.get,
+              set: function() {}
+            });
+          }
+          window.addEventListener('error', function(event) {
+            if (event && typeof event.filename === 'string' && event.filename.indexOf('chrome-extension://') === 0) {
+              event.stopImmediatePropagation();
+              event.preventDefault();
+            }
+          }, true);
+        } catch (e) {}
+        try {
+          var pref = localStorage.getItem('easywrite_theme_preference') || localStorage.getItem('easywrite_theme') || 'system';
+          var isDark = false;
+          if (pref === 'dark') {
+            isDark = true;
+          } else if (pref === 'light') {
+            isDark = false;
+          } else {
+            isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          }
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+            document.documentElement.style.colorScheme = 'dark';
+          } else {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.style.colorScheme = 'light';
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>easywrite — Fiction Writing Progress & Story Workspace</title>
+    <meta name="description" content="A focused writing-progress tracking and story organization workspace for fiction writers with real-time multi-user collaboration and smart completeness calculation." />
+    <meta property="og:title" content="easywrite — Fiction Writing Progress & Story Workspace" />
+    <meta property="og:description" content="A focused writing-progress tracking and story organization workspace for fiction writers with real-time multi-user collaboration and smart completeness calculation." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  </head>
+  <body class="bg-neutral-50 text-neutral-900 antialiased selection:bg-amber-100 selection:text-amber-900 dark:bg-neutral-950 dark:text-neutral-100 dark:selection:bg-amber-900/40 dark:selection:text-amber-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
