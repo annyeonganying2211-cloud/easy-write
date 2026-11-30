@@ -22,8 +22,13 @@ export class ErrorBoundary extends React.Component<
     };
   }
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    let rawMessage = error?.message || 'An unexpected error occurred.';
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    const rawMessage =
+      error instanceof Error
+        ? error.message || 'An unexpected error occurred.'
+        : typeof error === 'string' && error.trim().length > 0
+        ? error
+        : 'An unexpected error occurred.';
     let parsedMessage = rawMessage;
 
     try {
@@ -49,6 +54,15 @@ export class ErrorBoundary extends React.Component<
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     console.error('easywrite ErrorBoundary caught error:', error, errorInfo);
   }
+
+  handleRecover = () => {
+    this.setState({
+      hasError: false,
+      errorMessage: '',
+      isQuotaError: false,
+      isPermissionError: false,
+    });
+  };
 
   handleReload = () => {
     this.setState({
@@ -89,8 +103,16 @@ export class ErrorBoundary extends React.Component<
                 : this.state.errorMessage}
             </p>
 
-            <div className="flex justify-end">
+            <div className="flex items-center justify-end gap-2">
               <button
+                type="button"
+                onClick={this.handleRecover}
+                className="px-3.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 rounded-lg hover:bg-neutral-200 dark:hover:bg-neutral-700 transition-colors"
+              >
+                Try Again
+              </button>
+              <button
+                type="button"
                 onClick={this.handleReload}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-lg hover:bg-neutral-800 dark:hover:bg-neutral-200 transition-colors"
               >

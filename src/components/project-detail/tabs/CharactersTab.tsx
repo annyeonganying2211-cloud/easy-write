@@ -94,10 +94,10 @@ export const CharactersTab: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isAddingCharacter, selectedCharacterId, characterToDelete, setSelectedCharacterId]);
 
-  if (!activeProject) return null;
-
-  const characters = activeProject.characters || [];
-  const activeViewCharacter = characters.find(c => c.id === selectedCharacterId) || null;
+  const characters = useMemo(
+    () => activeProject?.characters || [],
+    [activeProject?.characters]
+  );
 
   const filteredCharacters = useMemo(() => {
     return characters.filter(c => {
@@ -105,16 +105,20 @@ export const CharactersTab: React.FC = () => {
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         return (
-          c.name.toLowerCase().includes(q) ||
-          (c.nickname && c.nickname.toLowerCase().includes(q)) ||
-          c.appearance.toLowerCase().includes(q) ||
-          c.personality.toLowerCase().includes(q) ||
-          c.occupation?.toLowerCase().includes(q)
+          (c.name || '').toLowerCase().includes(q) ||
+          Boolean(c.nickname && c.nickname.toLowerCase().includes(q)) ||
+          (c.appearance || '').toLowerCase().includes(q) ||
+          (c.personality || '').toLowerCase().includes(q) ||
+          Boolean(c.occupation && c.occupation.toLowerCase().includes(q))
         );
       }
       return true;
     });
   }, [characters, selectedRole, searchQuery]);
+
+  if (!activeProject) return null;
+
+  const activeViewCharacter = characters.find(c => c.id === selectedCharacterId) || null;
 
   const openAddModal = () => {
     setFormName('');

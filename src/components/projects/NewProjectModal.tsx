@@ -25,6 +25,7 @@ export const NewProjectModal: React.FC = () => {
   const [projectColor, setProjectColor] = useState('#d97706');
   const [tagsInput, setTagsInput] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isUploadingCover, setIsUploadingCover] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   if (!isNewProjectOpen) return null;
@@ -70,11 +71,12 @@ export const NewProjectModal: React.FC = () => {
     setCoverImageAlt('');
     setProjectColor('#d97706');
     setTagsInput('');
+    setIsUploadingCover(false);
     setSubmitError(null);
   };
 
   const executeCreate = async () => {
-    if (!title.trim() || isSubmitting) return;
+    if (!title.trim() || isSubmitting || isUploadingCover) return;
 
     const tags = tagsInput
       .split(',')
@@ -280,6 +282,7 @@ export const NewProjectModal: React.FC = () => {
               entityType="project_cover"
               aspectRatioLabel={t('proj.bookCoverRatio')}
               enableCropping={true}
+              onUploadingChange={setIsUploadingCover}
               onImageChange={(img) => {
                 setCoverImage(img?.url || '');
                 setCoverImageId(img?.id || '');
@@ -385,7 +388,7 @@ export const NewProjectModal: React.FC = () => {
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || isUploadingCover}
               className="px-5 py-2 text-xs font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-lg hover:bg-neutral-800 dark:hover:bg-neutral-200 transition-colors shadow-xs disabled:opacity-60"
             >
               {isSubmitting ? t('status.saving') : t('newProj.createCta')}

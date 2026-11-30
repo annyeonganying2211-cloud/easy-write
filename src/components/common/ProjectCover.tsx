@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { BookOpen } from 'lucide-react';
 
 interface ProjectCoverProps {
@@ -22,8 +22,13 @@ export const ProjectCover: React.FC<ProjectCoverProps> = ({
 }) => {
   const [hasError, setHasError] = useState(false);
 
+  useEffect(() => {
+    setHasError(false);
+  }, [coverImage]);
+
   // Compute initials (up to 2 letters)
-  const initials = title
+  const safeTitle = title || '';
+  const initials = safeTitle
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, 2)

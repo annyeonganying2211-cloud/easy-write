@@ -35,30 +35,28 @@ export const SettingsTab: React.FC = () => {
     t,
   } = useApp();
 
-  if (!activeProject) return null;
-
   // General state
-  const [title, setTitle] = useState(activeProject.title);
-  const [subtitle, setSubtitle] = useState(activeProject.subtitle || '');
-  const [description, setDescription] = useState(activeProject.description);
-  const [genre, setGenre] = useState(activeProject.genre);
-  const [coverImage, setCoverImage] = useState(activeProject.coverImage || '');
-  const [coverImageId, setCoverImageId] = useState(activeProject.coverImageId || '');
-  const [coverImageAlt, setCoverImageAlt] = useState(activeProject.coverImageAlt || '');
-  const [projectColor, setProjectColor] = useState(activeProject.projectColor || '#d97706');
-  const [tagsInput, setTagsInput] = useState((activeProject.tags || []).join(', '));
+  const [title, setTitle] = useState(activeProject?.title ?? '');
+  const [subtitle, setSubtitle] = useState(activeProject?.subtitle ?? '');
+  const [description, setDescription] = useState(activeProject?.description ?? '');
+  const [genre, setGenre] = useState(activeProject?.genre ?? 'Fiction');
+  const [coverImage, setCoverImage] = useState(activeProject?.coverImage ?? '');
+  const [coverImageId, setCoverImageId] = useState(activeProject?.coverImageId ?? '');
+  const [coverImageAlt, setCoverImageAlt] = useState(activeProject?.coverImageAlt ?? '');
+  const [projectColor, setProjectColor] = useState(activeProject?.projectColor ?? '#d97706');
+  const [tagsInput, setTagsInput] = useState((activeProject?.tags || []).join(', '));
 
   // Writing Goals state
-  const [targetWordCount, setTargetWordCount] = useState<number>(activeProject.targetWordCount || 80000);
-  const [targetChapterCount, setTargetChapterCount] = useState<number>(activeProject.targetChapterCount || 20);
-  const [dailyWritingGoal, setDailyWritingGoal] = useState<number>(activeProject.dailyWritingGoal || 1000);
-  const [targetDate, setTargetDate] = useState(activeProject.targetCompletionDate || '');
+  const [targetWordCount, setTargetWordCount] = useState<number>(activeProject?.targetWordCount || 80000);
+  const [targetChapterCount, setTargetChapterCount] = useState<number>(activeProject?.targetChapterCount || 20);
+  const [dailyWritingGoal, setDailyWritingGoal] = useState<number>(activeProject?.dailyWritingGoal || 1000);
+  const [targetDate, setTargetDate] = useState(activeProject?.targetCompletionDate ?? '');
 
   // Status
-  const [status, setStatus] = useState<ProjectStatus>(activeProject.status);
+  const [status, setStatus] = useState<ProjectStatus>(activeProject?.status ?? 'Planning');
 
   // Components Structure state
-  const [components, setComponents] = useState<ProjectComponent[]>(activeProject.components || []);
+  const [components, setComponents] = useState<ProjectComponent[]>(activeProject?.components || []);
 
   // Confirm delete modal
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -67,18 +65,19 @@ export const SettingsTab: React.FC = () => {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const isDirtyRef = useRef(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const activeProjectRef = useRef<Project>(activeProject);
+  const activeProjectRef = useRef<Project | null>(activeProject);
   activeProjectRef.current = activeProject;
-  const loadedProjectIdRef = useRef<string>(activeProject.id);
+  const loadedProjectIdRef = useRef<string>(activeProject?.id ?? '');
 
   // Keep local inputs synchronized if user switches to a different project
   useEffect(() => {
+    if (!activeProject) return;
     if (loadedProjectIdRef.current !== activeProject.id) {
       loadedProjectIdRef.current = activeProject.id;
-      setTitle(activeProject.title);
+      setTitle(activeProject.title ?? '');
       setSubtitle(activeProject.subtitle || '');
-      setDescription(activeProject.description);
-      setGenre(activeProject.genre);
+      setDescription(activeProject.description ?? '');
+      setGenre(activeProject.genre ?? 'Fiction');
       setCoverImage(activeProject.coverImage || '');
       setCoverImageId(activeProject.coverImageId || '');
       setCoverImageAlt(activeProject.coverImageAlt || '');
@@ -88,7 +87,7 @@ export const SettingsTab: React.FC = () => {
       setTargetChapterCount(activeProject.targetChapterCount || 20);
       setDailyWritingGoal(activeProject.dailyWritingGoal || 1000);
       setTargetDate(activeProject.targetCompletionDate || '');
-      setStatus(activeProject.status);
+      setStatus(activeProject.status ?? 'Planning');
       setComponents(activeProject.components || []);
       isDirtyRef.current = false;
       setHasUnsavedChanges(false);
@@ -96,6 +95,8 @@ export const SettingsTab: React.FC = () => {
   }, [activeProject]);
 
   const buildUpdatedProject = useCallback((): Project | null => {
+    const current = activeProjectRef.current;
+    if (!current) return null;
     const trimmedTitle = title.trim();
     if (!trimmedTitle) return null;
 
@@ -105,7 +106,7 @@ export const SettingsTab: React.FC = () => {
       .filter(Boolean);
 
     return {
-      ...activeProjectRef.current,
+      ...current,
       title: trimmedTitle,
       subtitle: subtitle.trim(),
       description: description.trim(),
@@ -169,7 +170,7 @@ export const SettingsTab: React.FC = () => {
 
   // Debounced auto-save (700ms after user stops typing/changing settings)
   useEffect(() => {
-    if (!isDirtyRef.current) return;
+    if (!isDirtyRef.current || !activeProjectRef.current) return;
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
@@ -216,6 +217,8 @@ export const SettingsTab: React.FC = () => {
       }
     };
   }, []);
+
+  if (!activeProject) return null;
 
   const totalWeights = components.reduce((sum, c) => sum + (Number(c.weight) || 0), 0);
 

@@ -9,7 +9,10 @@ const LOCAL_STORAGE_KEY_SETTINGS = 'easywrite_settings_v1';
 export function getLocalProjects(): Project[] {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY_PROJECTS);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
   } catch (e) {
     // ignore
   }
@@ -27,7 +30,10 @@ export function saveLocalProjects(projects: Project[]) {
 export function getLocalActivities(): Activity[] {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY_ACTIVITIES);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
   } catch (e) {
     // ignore
   }
@@ -45,7 +51,27 @@ export function saveLocalActivities(activities: Activity[]) {
 export function getLocalSettings(): UserSettings {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY_SETTINGS);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...defaultUserSettings,
+          ...parsed,
+          dashboardWidgets: {
+            ...defaultUserSettings.dashboardWidgets,
+            ...(parsed.dashboardWidgets && typeof parsed.dashboardWidgets === 'object'
+              ? parsed.dashboardWidgets
+              : {}),
+          },
+          loginDates: Array.isArray(parsed.loginDates)
+            ? parsed.loginDates
+            : defaultUserSettings.loginDates,
+          workingDates: Array.isArray(parsed.workingDates)
+            ? parsed.workingDates
+            : defaultUserSettings.workingDates,
+        };
+      }
+    }
   } catch (e) {
     // ignore
   }

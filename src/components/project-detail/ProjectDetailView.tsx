@@ -191,7 +191,7 @@ export const ProjectDetailView: React.FC = () => {
                 <StatusBadge status={activeProject.status} size="sm" />
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">
-                  {activeProject.currentWordCount.toLocaleString()} / {activeProject.targetWordCount.toLocaleString()} {t('dash.words')} ({formatPercentage(wordGoalPct)})
+                  {(activeProject.currentWordCount || 0).toLocaleString()} / {(activeProject.targetWordCount || 0).toLocaleString()} {t('dash.words')} ({formatPercentage(wordGoalPct)})
                 </span>
               </div>
             </div>

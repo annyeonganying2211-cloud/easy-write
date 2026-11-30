@@ -154,7 +154,7 @@ export const OverviewTab: React.FC = () => {
               <div className="flex justify-between gap-2">
                 <span>{t('overview.manuscriptWords')}</span>
                 <span className="font-semibold text-neutral-900 dark:text-neutral-100">
-                  {activeProject.currentWordCount.toLocaleString()} / {activeProject.targetWordCount.toLocaleString()} ({formatPercentage(wordGoalPct)})
+                  {(activeProject.currentWordCount || 0).toLocaleString()} / {(activeProject.targetWordCount || 0).toLocaleString()} ({formatPercentage(wordGoalPct)})
                 </span>
               </div>
               <ProgressBar percentage={wordGoalPct} heightClass="h-1.5" />
@@ -378,7 +378,7 @@ export const OverviewTab: React.FC = () => {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {activeProject.components.map((comp) => (
+          {(activeProject.components || []).map((comp) => (
             <div
               key={comp.id}
               className="p-4 rounded-xl border border-neutral-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-900 space-y-2"
@@ -434,7 +434,7 @@ export const OverviewTab: React.FC = () => {
                     {t('export.chapter')} {ch.chapterNumber}: {ch.title}
                   </div>
                   <div className="text-[11px] text-neutral-500 font-mono tabular-nums mt-0.5">
-                    {ch.wordCount.toLocaleString()} / {ch.targetWordCount.toLocaleString()} {t('dash.words')} · {formatPercentage(calculateExactPercentage(ch.wordCount, ch.targetWordCount))}
+                    {(ch.wordCount || 0).toLocaleString()} / {(ch.targetWordCount || 0).toLocaleString()} {t('dash.words')} · {formatPercentage(calculateExactPercentage(ch.wordCount || 0, ch.targetWordCount || 0))}
                   </div>
                 </div>
                 <StatusBadge status={ch.status} size="sm" />

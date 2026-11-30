@@ -191,7 +191,7 @@ export function recalculateProjectProgress(project: Project): Project {
   const effectiveWordCount = Math.max(project.currentWordCount || 0, chapterWordSum);
   const currentChapterCount = normalizedChapters.length;
 
-  const updatedComponents = project.components.map(comp => {
+  const updatedComponents = (project.components || []).map(comp => {
     const derived = calculateComponentCompletion(comp, {
       ...project,
       chapters: normalizedChapters,
@@ -242,16 +242,19 @@ export function getNextStepRecommendation(
   const draftingChapter = chapters.find(c => c.status === 'Drafting');
   if (draftingChapter) {
     const chTitle = draftingChapter.title || (isId ? 'Tanpa Judul' : 'Untitled');
+    const draftWords = (draftingChapter.wordCount || 0).toLocaleString();
+    const targetWords = (draftingChapter.targetWordCount || 0).toLocaleString();
+    const draftPct = draftingChapter.completionPercentage || 0;
     return isId
       ? {
           title: `Lanjutkan Bab ${draftingChapter.chapterNumber}: ${chTitle}`,
-          description: `Saat ini telah mencapai ${draftingChapter.completionPercentage}% (${draftingChapter.wordCount.toLocaleString()} / ${draftingChapter.targetWordCount.toLocaleString()} kata).`,
+          description: `Saat ini telah mencapai ${draftPct}% (${draftWords} / ${targetWords} kata).`,
           actionText: 'Tulis Bab',
           tabTarget: 'writing',
         }
       : {
           title: `Continue Chapter ${draftingChapter.chapterNumber}: ${chTitle}`,
-          description: `Currently ${draftingChapter.completionPercentage}% complete (${draftingChapter.wordCount.toLocaleString()} / ${draftingChapter.targetWordCount.toLocaleString()} words).`,
+          description: `Currently ${draftPct}% complete (${draftWords} / ${targetWords} words).`,
           actionText: 'Write Chapter',
           tabTarget: 'writing',
         };
@@ -260,16 +263,17 @@ export function getNextStepRecommendation(
   // 2. Check for draft complete chapters needing revision
   const needsRevision = chapters.find(c => c.status === 'Draft complete');
   if (needsRevision) {
+    const revWords = (needsRevision.wordCount || 0).toLocaleString();
     return isId
       ? {
           title: `Revisi Bab ${needsRevision.chapterNumber}: ${needsRevision.title}`,
-          description: `Draf pertama telah selesai dengan ${needsRevision.wordCount.toLocaleString()} kata dan siap untuk tahap revisi.`,
+          description: `Draf pertama telah selesai dengan ${revWords} kata dan siap untuk tahap revisi.`,
           actionText: 'Mulai Revisi',
           tabTarget: 'writing',
         }
       : {
           title: `Revise Chapter ${needsRevision.chapterNumber}: ${needsRevision.title}`,
-          description: `First draft is complete with ${needsRevision.wordCount.toLocaleString()} words. Ready for your revision pass.`,
+          description: `First draft is complete with ${revWords} words. Ready for your revision pass.`,
           actionText: 'Begin Revision',
           tabTarget: 'writing',
         };
@@ -294,7 +298,9 @@ export function getNextStepRecommendation(
   }
 
   // 4. Check lowest completed component with significant weight
-  const sortedComponents = [...project.components].sort((a, b) => a.completionPercentage - b.completionPercentage);
+  const sortedComponents = [...(project.components || [])].sort(
+    (a, b) => (a.completionPercentage || 0) - (b.completionPercentage || 0)
+  );
   const lowest = sortedComponents[0];
 
   if (lowest && lowest.completionPercentage < 50) {
@@ -346,16 +352,18 @@ export function getNextStepRecommendation(
   }
 
   // 5. Default next chapter or general polish
+  const totalWordsStr = (project.currentWordCount || 0).toLocaleString();
+  const overallPct = project.overallCompleteness || 0;
   return isId
     ? {
         title: `Lanjutkan ${project.title}`,
-        description: `Total kelengkapan cerita saat ini ${project.overallCompleteness}% dengan ${project.currentWordCount.toLocaleString()} kata tertulis.`,
+        description: `Total kelengkapan cerita saat ini ${overallPct}% dengan ${totalWordsStr} kata tertulis.`,
         actionText: 'Buka Proyek',
         tabTarget: 'overview',
       }
     : {
         title: `Continue ${project.title}`,
-        description: `Overall story is ${project.overallCompleteness}% complete across ${project.currentWordCount.toLocaleString()} words.`,
+        description: `Overall story is ${overallPct}% complete across ${totalWordsStr} words.`,
         actionText: 'Open Project',
         tabTarget: 'overview',
       };

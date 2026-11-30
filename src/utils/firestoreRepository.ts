@@ -119,7 +119,7 @@ function clampString(val: unknown, maxLen: number, fallback = ''): string {
 }
 
 export function sanitizeId(rawId: string, prefix: string): string {
-  const cleaned = (rawId || '')
+  const cleaned = String(rawId ?? '')
     .replace(/[^a-zA-Z0-9_\-]/g, '-')
     .slice(0, BLUEPRINT_LIMITS.ID_MAX);
   if (cleaned.length > 0 && BLUEPRINT_LIMITS.ID_PATTERN.test(cleaned)) {

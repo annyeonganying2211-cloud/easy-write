@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { User, Shield, Sparkles, Feather } from 'lucide-react';
 import { CharacterRole } from '../../types';
 
@@ -21,7 +21,12 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
 }) => {
   const [hasError, setHasError] = useState(false);
 
-  const initials = name
+  useEffect(() => {
+    setHasError(false);
+  }, [avatarUrl]);
+
+  const safeName = name || '';
+  const initials = safeName
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, 2)

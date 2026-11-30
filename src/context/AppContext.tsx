@@ -297,6 +297,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const persistedContentKeysRef = useRef<Set<string>>(new Set());
   const chapterSaveSeqRef = useRef<Record<string, number>>({});
   const inFlightChapterContentRef = useRef<Record<string, ChapterContentRecord>>({});
+  const pendingCreatedProjectsRef = useRef<Record<string, Project>>({});
 
   const activitiesRef = useRef<Activity[]>(activities);
   activitiesRef.current = activities;
@@ -424,10 +425,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Re-throw fatal Firestore errors so ErrorBoundary handles them cleanly
-  if (firestoreFatalError) {
-    throw firestoreFatalError;
-  }
+  const handleSetActiveProjectId = useCallback((id: string | null) => {
+    setActiveProjectId(id);
+    if (id === null) {
+      setActiveProjectTab('overview');
+      setSelectedCharacterId(null);
+      setSelectedChapterId(null);
+    }
+  }, []);
 
   // Listen to OS system theme changes
   useEffect(() => {
@@ -470,9 +475,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setChapterContentsMap({});
       persistedContentKeysRef.current = new Set();
       inFlightChapterContentRef.current = {};
+      pendingCreatedProjectsRef.current = {};
       chapterSaveSeqRef.current = {};
       setActivities([]);
       setActiveProjectId(null);
+      setActiveProjectTab('overview');
+      setSelectedCharacterId(null);
+      setSelectedChapterId(null);
       setIsDataLoading(false);
       setSaveStatus('idle');
       setSaveError(null);
@@ -631,7 +640,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           uid,
           (nextProjects) => {
             if (isCancelled) return;
-            setRawProjects(nextProjects);
+            const serverIds = new Set(nextProjects.map((p) => p.id));
+            const stillPending: Project[] = [];
+            for (const [pendingId, pendingProj] of Object.entries(
+              pendingCreatedProjectsRef.current
+            )) {
+              if (serverIds.has(pendingId)) {
+                delete pendingCreatedProjectsRef.current[pendingId];
+              } else {
+                stillPending.push(pendingProj);
+              }
+            }
+            setRawProjects(
+              stillPending.length > 0 ? [...stillPending, ...nextProjects] : nextProjects
+            );
             if (!projectsLoaded) {
               projectsLoaded = true;
               markInitialLoadIfReady();
@@ -838,11 +860,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clearTimeout(entry.timer);
     });
     draftWordLogQueueRef.current = {};
+    pendingCreatedProjectsRef.current = {};
     recordedLoginKeyRef.current = null;
     recordedWorkKeyRef.current = null;
     await signOutUser();
     setActivePage('dashboard');
     setActiveProjectId(null);
+    setActiveProjectTab('overview');
+    setSelectedCharacterId(null);
+    setSelectedChapterId(null);
     showToast(
       languageRef.current === 'id' ? 'Berhasil keluar dengan aman' : 'Signed out safely',
       'info'
@@ -1009,26 +1035,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       try {
         const saved = await createProjectInFirestore(recalculated, firebaseUser.uid);
+        pendingCreatedProjectsRef.current[saved.id] = saved;
         setRawProjects((prev) => {
           if (prev.some((p) => p.id === saved.id)) return prev;
           return [saved, ...prev];
         });
 
-        await recordActivity({
-          id: generateStableId('act'),
-          projectId: saved.id,
-          projectName: saved.title,
-          timestamp: new Date().toISOString(),
-          action: `Created new project "${saved.title}"`,
-          objectType: 'project',
-          objectTitle: saved.title,
-          wordsAdded: 0,
-          progressDelta: 0,
-          details: `Project started with template ${saved.template}`,
-        });
+        try {
+          await recordActivity({
+            id: generateStableId('act'),
+            projectId: saved.id,
+            projectName: saved.title,
+            timestamp: new Date().toISOString(),
+            action: `Created new project "${saved.title}"`,
+            objectType: 'project',
+            objectTitle: saved.title,
+            wordsAdded: 0,
+            progressDelta: 0,
+            details: `Project started with template ${saved.template}`,
+          });
+        } catch (activityErr) {
+          console.error('Non-fatal activity error after project creation:', activityErr);
+        }
 
-        recordWorkingDay();
+        try {
+          recordWorkingDay();
+        } catch (streakErr) {
+          console.error('Non-fatal streak error after project creation:', streakErr);
+        }
+
         setSaveStatus('saved');
+        setActiveProjectTab('overview');
+        setSelectedCharacterId(null);
+        setSelectedChapterId(null);
         setActiveProjectId(saved.id);
         setActivePage('project-detail');
         showToast(
@@ -1203,8 +1242,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           return next;
         });
+        delete pendingCreatedProjectsRef.current[id];
         if (activeProjectId === id) {
           setActiveProjectId(null);
+          setActiveProjectTab('overview');
+          setSelectedCharacterId(null);
+          setSelectedChapterId(null);
           setActivePage('projects');
         }
         setSaveStatus('saved');
@@ -2487,6 +2530,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [firebaseUser, updateSettings]
   );
 
+  // Re-throw fatal Firestore errors after all hooks so ErrorBoundary handles them cleanly
+  if (firestoreFatalError) {
+    throw firestoreFatalError;
+  }
+
   return (
     <AppContext.Provider
       value={{
@@ -2513,7 +2561,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activePage,
         setActivePage,
         activeProjectId,
-        setActiveProjectId,
+        setActiveProjectId: handleSetActiveProjectId,
         activeProjectTab,
         setActiveProjectTab,
         selectedCharacterId,

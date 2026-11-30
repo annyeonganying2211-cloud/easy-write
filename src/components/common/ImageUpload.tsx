@@ -23,6 +23,7 @@ interface ImageUploadProps {
   aspectRatioLabel?: string;
   enableCropping?: boolean;
   onImageChange: (image: { id?: string; url?: string; altText?: string } | null) => void;
+  onUploadingChange?: (uploading: boolean) => void;
   className?: string;
 }
 
@@ -34,6 +35,7 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
   aspectRatioLabel,
   enableCropping = true,
   onImageChange,
+  onUploadingChange,
   className = '',
 }) => {
   const { uploadImage, deleteImage, showToast, t } = useApp();
@@ -105,6 +107,7 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
 
   const handleExecuteUpload = async (file: File | null, base64Data: string) => {
     setIsUploading(true);
+    onUploadingChange?.(true);
     setErrorMessage(null);
     try {
       const effectiveFile = file || dataUrlToFile(base64Data, filename || 'image.jpg');
@@ -126,6 +129,7 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
       setPreviewUrl(currentImageUrl || null);
     } finally {
       setIsUploading(false);
+      onUploadingChange?.(false);
     }
   };
 
@@ -267,9 +271,15 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
             <input
               type="text"
               value={altText}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                }
+              }}
               onChange={(e) => {
                 setAltText(e.target.value);
                 onImageChange({
+                  id: currentImageId,
                   url: previewUrl,
                   altText: e.target.value,
                 });
