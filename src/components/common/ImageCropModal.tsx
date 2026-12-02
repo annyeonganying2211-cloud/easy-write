@@ -213,6 +213,8 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
               ref={imgRef}
               src={imageSrc}
               alt="Crop preview"
+              crossOrigin={imageSrc.startsWith('data:') ? undefined : 'anonymous'}
+              referrerPolicy="no-referrer"
               onLoad={(e) => {
                 const target = e.currentTarget;
                 setNaturalSize({

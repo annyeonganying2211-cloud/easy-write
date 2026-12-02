@@ -366,7 +366,7 @@ export function countParagraphsFromHtml(html?: string, fallbackText?: string): n
 export function renderSanitizedHtmlToReact(
   rawHtml: string | undefined,
   fallbackPlainText: string | undefined,
-  formatting: ChapterFormatting
+  formatting: Omit<ChapterFormatting, 'lineHeight'> & { lineHeight: number }
 ): React.ReactNode {
   const safeHtml =
     rawHtml && rawHtml.trim()

@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../../../context/AppContext';
 import { Chapter, ChapterFormatting, ChapterSnapshot } from '../../../types';
-import { subscribeToChapterSnapshots } from '../../../utils/firestoreRepository';
 import { countWords } from '../../../utils/completeness';
 import {
   getFontFamilyCss,
@@ -142,6 +141,7 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
 }) => {
   const {
     firebaseUser,
+    snapshots: allSnapshots,
     createChapterSnapshot,
     restoreChapterSnapshot,
     deleteChapterSnapshot,
@@ -149,8 +149,18 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
     t,
   } = useApp();
 
-  const [snapshots, setSnapshots] = useState<ChapterSnapshot[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const snapshots = useMemo<ChapterSnapshot[]>(() => {
+    if (!firebaseUser) return [];
+    return allSnapshots
+      .filter((s) => s.projectId === projectId && s.chapterId === chapter.id)
+      .sort(
+        (a, b) =>
+          Date.parse(b.savedAt || b.createdAt || '') -
+          Date.parse(a.savedAt || a.createdAt || '')
+      );
+  }, [firebaseUser, allSnapshots, projectId, chapter.id]);
+
+  const isLoading = false;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'preview' | 'compare'>('preview');
   const [snapshotLabel, setSnapshotLabel] = useState('');
@@ -162,32 +172,11 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
   const liveWordCount = useMemo(() => countWords(liveContent), [liveContent]);
 
   useEffect(() => {
-    if (!firebaseUser) {
-      setIsLoading(false);
-      return;
-    }
-
-    setIsLoading(true);
-    const unsub = subscribeToChapterSnapshots(
-      firebaseUser.uid,
-      projectId,
-      chapter.id,
-      (nextSnapshots) => {
-        setSnapshots(nextSnapshots);
-        setIsLoading(false);
-        setSelectedId((prev) => {
-          if (prev && nextSnapshots.some((s) => s.id === prev)) return prev;
-          return nextSnapshots[0]?.id ?? null;
-        });
-      },
-      (err) => {
-        console.error('Snapshot subscription failed:', err);
-        setIsLoading(false);
-      }
-    );
-
-    return () => unsub();
-  }, [firebaseUser, projectId, chapter.id]);
+    setSelectedId((prev) => {
+      if (prev && snapshots.some((s) => s.id === prev)) return prev;
+      return snapshots[0]?.id ?? null;
+    });
+  }, [snapshots]);
 
   // Esc key closes modal when confirm dialog is closed
   useEffect(() => {

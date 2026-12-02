@@ -106,6 +106,20 @@
   widows: 3;
 }
 
+.print-prose.print-force-align p,
+.print-prose.print-force-align li,
+.print-prose.print-force-align blockquote {
+  text-align: var(--print-text-align, left) !important;
+}
+
+.print-prose.print-force-indent p:first-child {
+  text-indent: 0 !important;
+}
+
+.print-prose.print-force-indent p + p {
+  text-indent: var(--print-indent, 0px) !important;
+}
+
 .print-prose p:last-child {
   margin-bottom: 0;
 }
@@ -232,7 +246,7 @@
   }
 
   .print-cover-page {
-    min-height: 242mm !important;
+    min-height: 92vh !important;
     display: flex !important;
     flex-direction: column !important;
     align-items: center !important;
@@ -247,10 +261,10 @@
 
   .print-cover-page-fullbleed {
     page: cover-page !important;
-    width: 210mm !important;
-    height: 297mm !important;
-    min-height: 297mm !important;
-    max-height: 297mm !important;
+    width: 100% !important;
+    height: 100vh !important;
+    min-height: 100vh !important;
+    max-height: 100vh !important;
     overflow: hidden !important;
     padding: 0 !important;
     margin: 0 !important;
@@ -260,19 +274,27 @@
   }
 
   .print-cover-image-fullbleed {
-    width: 210mm !important;
-    height: 297mm !important;
+    width: 100% !important;
+    height: 100% !important;
     max-width: none !important;
     max-height: none !important;
-    object-fit: cover !important;
     border-radius: 0 !important;
     border: none !important;
     box-shadow: none !important;
     display: block !important;
   }
 
+  .print-cover-image-framed {
+    width: var(--print-cover-width, 62%) !important;
+    max-width: 100% !important;
+    max-height: 84vh !important;
+    height: auto !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+  }
+
   .print-title-page {
-    min-height: 242mm !important;
+    min-height: 92vh !important;
     display: flex !important;
     flex-direction: column !important;
     align-items: center !important;

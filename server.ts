@@ -1,587 +1,1398 @@
+import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
-import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
-import { initialProjects, initialActivities, defaultUserSettings } from './src/utils/seedData';
-import { Project, Activity, UserSettings, CollaboratorPresence } from './src/types';
+import { defaultUserSettings } from './src/utils/seedData';
+import { Project, Activity, UserSettings, ChapterSnapshot } from './src/types';
 import { recalculateProjectProgress } from './src/utils/completeness';
 import { parseAutomaticInput } from './src/utils/nlpParser';
+import {
+  ensureD1Schema,
+  executeD1,
+  getDatabaseProviderInfo,
+  queryD1,
+  queryOneD1,
+} from './server/d1Client';
+import {
+  AuthenticatedRequest,
+  createOrRefreshUserSession,
+  createRateLimiter,
+  extractClientIp,
+  isValidEntityId,
+  listActiveUserSessions,
+  listRecentSecurityAuditLogs,
+  maskIpAddress,
+  parseDeviceLabel,
+  recordSecurityAuditEvent,
+  requireAuthenticatedUser,
+  revokeOtherUserSessions,
+  revokeUserSession,
+  sameOriginGuardMiddleware,
+  securityHeadersMiddleware,
+} from './server/security';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = 3000;
-const DATA_DIR = path.resolve(__dirname, 'data');
-const DATA_FILE = path.join(DATA_DIR, 'easywrite-store.json');
-const DATA_UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
-const DATA_UPLOADS_META = path.join(DATA_DIR, 'uploads-meta.json');
 
-// Ensure data and uploads directories exist
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+// ImageKit.io configuration (private key strictly from server-side process.env)
+const IMAGEKIT_URL_ENDPOINT = (
+  process.env.IMAGEKIT_URL_ENDPOINT || 'https://ik.imagekit.io/easywrite'
+).replace(/\/+$/, '');
+const IMAGEKIT_PUBLIC_KEY =
+  process.env.IMAGEKIT_PUBLIC_KEY || 'public_qStKm22RtawLmQJn0z9NU4DskEY=';
+const IMAGEKIT_PRIVATE_KEY = (process.env.IMAGEKIT_PRIVATE_KEY || '').trim();
+const IMAGEKIT_UPLOAD_API = 'https://upload.imagekit.io/api/v1/files/upload';
+const IMAGEKIT_FILES_API = 'https://api.imagekit.io/v1/files';
+
+const MAX_ACTIVITIES_PER_USER = 150;
+const MAX_SNAPSHOTS_PER_CHAPTER = 30;
+const ALLOWED_CLIENT_AUDIT_EVENTS = new Set([
+  'backup_json_exported',
+  'backup_json_restored',
+  'idle_timeout_logout',
+]);
+
+function sanitizeImageFilename(rawName: unknown, ext: string): string {
+  const fallback = `cover-${Date.now()}.${ext}`;
+  if (typeof rawName !== 'string' || !rawName.trim()) return fallback;
+  const base = path
+    .basename(rawName.trim())
+    .replace(/[^a-zA-Z0-9._-]/g, '-')
+    .slice(0, 80);
+  if (!base) return fallback;
+  const withoutExt = base.replace(/\.[^.]+$/, '') || `cover-${Date.now()}`;
+  return `${withoutExt}.${ext}`;
 }
-if (!fs.existsSync(DATA_UPLOADS_DIR)) {
-  fs.mkdirSync(DATA_UPLOADS_DIR, { recursive: true });
+
+function getImageKitFolder(entityType: unknown): string {
+  if (entityType === 'project_cover') return '/easywrite/covers';
+  if (entityType === 'character_illustration') return '/easywrite/characters';
+  return '/easywrite/uploads';
 }
 
-interface ImageMetaRecord {
-  id: string;
-  filename: string;
-  mimeType: string;
-  sizeBytes: number;
-  entityType?: string;
-  entityId?: string;
-  uploadedAt: string;
-  filepath: string;
-  altText?: string;
+function normalizeUserSettings(raw: unknown, fallbackName?: string): UserSettings {
+  const parsed = raw && typeof raw === 'object' ? (raw as Partial<UserSettings>) : {};
+  return {
+    ...defaultUserSettings,
+    ...parsed,
+    authorName: parsed.authorName || fallbackName || defaultUserSettings.authorName,
+    penName: parsed.penName || fallbackName || defaultUserSettings.penName,
+    dashboardWidgets: {
+      ...defaultUserSettings.dashboardWidgets,
+      ...(parsed.dashboardWidgets && typeof parsed.dashboardWidgets === 'object'
+        ? parsed.dashboardWidgets
+        : {}),
+    },
+    loginDates: Array.isArray(parsed.loginDates)
+      ? parsed.loginDates
+      : defaultUserSettings.loginDates,
+    workingDates: Array.isArray(parsed.workingDates)
+      ? parsed.workingDates
+      : defaultUserSettings.workingDates,
+  };
 }
 
-let imageMetaStore: Record<string, ImageMetaRecord> = {};
-
-function loadImageMeta() {
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
   try {
-    if (fs.existsSync(DATA_UPLOADS_META)) {
-      const raw = fs.readFileSync(DATA_UPLOADS_META, 'utf-8');
-      imageMetaStore = JSON.parse(raw);
-    }
-  } catch (err) {
-    console.error('Failed to load image metadata:', err);
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
   }
 }
 
-function saveImageMeta() {
-  try {
-    fs.writeFileSync(DATA_UPLOADS_META, JSON.stringify(imageMetaStore, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to save image metadata:', err);
+async function ensureUserRow(req: AuthenticatedRequest): Promise<UserSettings> {
+  const user = req.authUser!;
+  const nowIso = new Date().toISOString();
+  const existing = await queryOneD1<{ uid: string; settings_json: string }>(
+    `SELECT uid, settings_json FROM users WHERE uid = ?`,
+    [user.uid]
+  );
+
+  if (existing) {
+    await executeD1(
+      `UPDATE users
+       SET email = ?, display_name = ?, photo_url = ?, email_verified = ?, last_login_at = ?, updated_at = ?
+       WHERE uid = ?`,
+      [
+        user.email,
+        user.displayName,
+        user.photoUrl,
+        user.emailVerified ? 1 : 0,
+        nowIso,
+        nowIso,
+        user.uid,
+      ]
+    );
+    return normalizeUserSettings(safeJsonParse(existing.settings_json, {}), user.displayName);
   }
+
+  const initialSettings = normalizeUserSettings({}, user.displayName);
+  await executeD1(
+    `INSERT INTO users
+      (uid, email, display_name, photo_url, email_verified, settings_json, created_at, updated_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      user.uid,
+      user.email,
+      user.displayName,
+      user.photoUrl,
+      user.emailVerified ? 1 : 0,
+      JSON.stringify(initialSettings),
+      nowIso,
+      nowIso,
+      nowIso,
+    ]
+  );
+  return initialSettings;
 }
 
-loadImageMeta();
-
-// In-memory data store with file persistence
-interface StoreData {
-  projects: Project[];
-  activities: Activity[];
-  settings: UserSettings;
-}
-
-let store: StoreData = {
-  projects: initialProjects,
-  activities: initialActivities,
-  settings: defaultUserSettings,
-};
-
-function loadStore() {
-  try {
-    if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed.projects && Array.isArray(parsed.projects)) {
-        store = parsed;
-        return;
-      }
-    }
-  } catch (err) {
-    console.error('Failed to load store, using seed data:', err);
-  }
-  saveStore();
-}
-
-function saveStore() {
-  try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('Failed to save store:', err);
-  }
-}
-
-loadStore();
-
-// Express app setup
+// Express app setup with hardened security defaults
 const app = express();
-app.use(express.json({ limit: '100mb' }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(securityHeadersMiddleware);
+app.use(sameOriginGuardMiddleware);
+app.use(express.json({ limit: '25mb' }));
 
-// Active collaborators pool for WebSockets
-const activeCollaborators = new Map<string, {
-  ws: WebSocket;
-  info: CollaboratorPresence;
-}>();
-
-const COLLABORATOR_COLORS = [
-  '#d97706', // amber
-  '#0284c7', // sky
-  '#059669', // emerald
-  '#7c3aed', // violet
-  '#e11d48', // rose
-  '#4f46e5', // indigo
-];
-
-function broadcast(event: string, payload: any, senderId?: string) {
-  const msg = JSON.stringify({ event, payload });
-  for (const [id, client] of activeCollaborators.entries()) {
-    if (senderId && id === senderId) continue;
-    if (client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(msg);
-    }
-  }
-}
-
-function getCollaboratorsList(): CollaboratorPresence[] {
-  return Array.from(activeCollaborators.values()).map(c => c.info);
-}
-
-// REST API Endpoints
-// Projects
-app.get('/api/projects', (req: Request, res: Response) => {
-  res.json({ success: true, data: store.projects });
+const authRateLimiter = createRateLimiter({
+  name: 'auth',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 40,
 });
 
-app.post('/api/projects', (req: Request, res: Response) => {
+const uploadRateLimiter = createRateLimiter({
+  name: 'upload',
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 45,
+});
+
+const apiRateLimiter = createRateLimiter({
+  name: 'api',
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 350,
+});
+
+// ============================================================================
+// Health & Status (Zero sensitive info)
+// ============================================================================
+
+app.get('/api/health', async (_req: Request, res: Response) => {
   try {
-    const rawProject: Project = req.body;
-    const computed = recalculateProjectProgress(rawProject);
-    store.projects.unshift(computed);
-    
-    // Add creation activity
-    const newActivity: Activity = {
-      id: `act-${Date.now()}`,
-      projectId: computed.id,
-      projectName: computed.title,
-      timestamp: new Date().toISOString(),
-      action: `Created new project "${computed.title}"`,
-      objectType: 'project',
-      objectTitle: computed.title,
-      wordsAdded: 0,
-      progressDelta: 0,
-      details: `Project started with template ${computed.template}`,
-    };
-    store.activities.unshift(newActivity);
-    saveStore();
-
-    broadcast('project:created', computed);
-    broadcast('activity:new', newActivity);
-    res.status(201).json({ success: true, data: computed });
-  } catch (err: any) {
-    res.status(400).json({ success: false, error: err.message });
-  }
-});
-
-app.put('/api/projects/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const index = store.projects.findIndex(p => p.id === id);
-  if (index === -1) {
-    return res.status(404).json({ success: false, error: 'Project not found' });
-  }
-
-  try {
-    const updated = recalculateProjectProgress({
-      ...store.projects[index],
-      ...req.body,
-      id,
-    });
-    store.projects[index] = updated;
-    saveStore();
-
-    broadcast('project:updated', updated, req.headers['x-client-id'] as string);
-    res.json({ success: true, data: updated });
-  } catch (err: any) {
-    res.status(400).json({ success: false, error: err.message });
-  }
-});
-
-app.delete('/api/projects/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const index = store.projects.findIndex(p => p.id === id);
-  if (index === -1) {
-    return res.status(404).json({ success: false, error: 'Project not found' });
-  }
-
-  const removed = store.projects.splice(index, 1)[0];
-  saveStore();
-
-  // Clean up associated uploaded images if any
-  if (removed.coverImageId && imageMetaStore[removed.coverImageId]) {
-    try {
-      if (fs.existsSync(imageMetaStore[removed.coverImageId].filepath)) {
-        fs.unlinkSync(imageMetaStore[removed.coverImageId].filepath);
-      }
-      delete imageMetaStore[removed.coverImageId];
-      saveImageMeta();
-    } catch (e) {}
-  }
-  if (removed.characters) {
-    for (const char of removed.characters) {
-      if (char.illustrationImageId && imageMetaStore[char.illustrationImageId]) {
-        try {
-          if (fs.existsSync(imageMetaStore[char.illustrationImageId].filepath)) {
-            fs.unlinkSync(imageMetaStore[char.illustrationImageId].filepath);
-          }
-          delete imageMetaStore[char.illustrationImageId];
-        } catch (e) {}
-      }
-    }
-    saveImageMeta();
-  }
-
-  broadcast('project:deleted', { id });
-  res.json({ success: true, data: removed });
-});
-
-app.post('/api/projects/:id/duplicate', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const existing = store.projects.find(p => p.id === id);
-  if (!existing) {
-    return res.status(404).json({ success: false, error: 'Project not found' });
-  }
-
-  const duplicated: Project = {
-    ...JSON.parse(JSON.stringify(existing)),
-    id: `proj-${Date.now()}`,
-    title: `${existing.title} (Copy)`,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
-
-  const recomputed = recalculateProjectProgress(duplicated);
-  store.projects.unshift(recomputed);
-  saveStore();
-
-  broadcast('project:created', recomputed);
-  res.status(201).json({ success: true, data: recomputed });
-});
-
-// Activities
-app.get('/api/activities', (req: Request, res: Response) => {
-  res.json({ success: true, data: store.activities });
-});
-
-app.post('/api/activities', (req: Request, res: Response) => {
-  const activity: Activity = {
-    ...req.body,
-    id: req.body.id || `act-${Date.now()}`,
-    timestamp: req.body.timestamp || new Date().toISOString(),
-  };
-  store.activities.unshift(activity);
-  saveStore();
-  broadcast('activity:new', activity);
-  res.status(201).json({ success: true, data: activity });
-});
-
-app.post('/api/activities/undo/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const activityIndex = store.activities.findIndex(a => a.id === id);
-  if (activityIndex === -1) {
-    return res.status(404).json({ success: false, error: 'Activity not found' });
-  }
-
-  const act = store.activities[activityIndex];
-  if (act.undoData && act.undoData.previousProject) {
-    const projIndex = store.projects.findIndex(p => p.id === act.projectId);
-    if (projIndex !== -1) {
-      store.projects[projIndex] = act.undoData.previousProject;
-    }
-  }
-
-  // Remove activity or record undo note
-  store.activities.splice(activityIndex, 1);
-  saveStore();
-
-  const currentProject = store.projects.find(p => p.id === act.projectId);
-  if (currentProject) {
-    broadcast('project:updated', currentProject);
-  }
-  broadcast('activity:undone', { activityId: id });
-  res.json({ success: true, data: { activityId: id, currentProject } });
-});
-
-// Automatic Input NLP parse
-app.post('/api/auto-input/parse', (req: Request, res: Response) => {
-  const { input, activeProjectId } = req.body;
-  if (!input || typeof input !== 'string') {
-    return res.status(400).json({ success: false, error: 'Input text is required' });
-  }
-
-  const result = parseAutomaticInput(input, store.projects, activeProjectId);
-  res.json({ success: true, data: result });
-});
-
-// Settings
-app.get('/api/settings', (req: Request, res: Response) => {
-  res.json({ success: true, data: store.settings });
-});
-
-app.put('/api/settings', (req: Request, res: Response) => {
-  store.settings = { ...store.settings, ...req.body };
-  saveStore();
-  res.json({ success: true, data: store.settings });
-});
-
-// Image Storage & Management
-app.post('/api/images/upload', (req: Request, res: Response) => {
-  try {
-    const { filename, mimeType, dataBase64, entityType, entityId, altText } = req.body;
-
-    if (!dataBase64 || typeof dataBase64 !== 'string') {
-      return res.status(400).json({ success: false, error: 'Image data is required.' });
-    }
-
-    const cleanBase64 = dataBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
-    const buffer = Buffer.from(cleanBase64, 'base64');
-
-    // 10 MB limit check
-    const MAX_SIZE_BYTES = 10 * 1024 * 1024;
-    if (buffer.length > MAX_SIZE_BYTES) {
-      return res.status(400).json({
-        success: false,
-        error: 'Image is too large. Please choose an image under 10 MB.',
-      });
-    }
-
-    // MIME type check
-    const allowedMimes: Record<string, string> = {
-      'image/jpeg': 'jpg',
-      'image/jpg': 'jpg',
-      'image/png': 'png',
-      'image/webp': 'webp',
-    };
-
-    let normalizedMime = (mimeType || '').toLowerCase();
-    let ext = allowedMimes[normalizedMime];
-
-    // Magic bytes verification
-    if (buffer.length >= 4) {
-      if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-        normalizedMime = 'image/jpeg';
-        ext = 'jpg';
-      } else if (
-        buffer[0] === 0x89 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x4e &&
-        buffer[3] === 0x47
-      ) {
-        normalizedMime = 'image/png';
-        ext = 'png';
-      } else if (
-        buffer.length >= 12 &&
-        buffer.toString('utf-8', 0, 4) === 'RIFF' &&
-        buffer.toString('utf-8', 8, 12) === 'WEBP'
-      ) {
-        normalizedMime = 'image/webp';
-        ext = 'webp';
-      }
-    }
-
-    if (!ext) {
-      return res.status(400).json({
-        success: false,
-        error: 'Unsupported image format. Please upload JPG, PNG, or WEBP.',
-      });
-    }
-
-    const imageId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const savedFilename = `${imageId}.${ext}`;
-    const filePath = path.join(DATA_UPLOADS_DIR, savedFilename);
-
-    fs.writeFileSync(filePath, buffer);
-
-    const meta: ImageMetaRecord = {
-      id: imageId,
-      filename: filename || savedFilename,
-      mimeType: normalizedMime,
-      sizeBytes: buffer.length,
-      entityType,
-      entityId,
-      uploadedAt: new Date().toISOString(),
-      filepath: filePath,
-      altText: altText || filename || 'Uploaded image',
-    };
-
-    imageMetaStore[imageId] = meta;
-    saveImageMeta();
-
-    res.status(201).json({
+    await ensureD1Schema();
+    res.json({
       success: true,
-      image: {
-        id: imageId,
-        url: `/api/images/${imageId}`,
-        filename: meta.filename,
-        mimeType: meta.mimeType,
-        sizeBytes: meta.sizeBytes,
-        uploadedAt: meta.uploadedAt,
-        altText: meta.altText,
-      },
+      database: getDatabaseProviderInfo(),
     });
   } catch (err: any) {
-    console.error('Image upload error:', err);
-    res.status(500).json({ success: false, error: err.message || 'Failed to process image.' });
+    res.status(503).json({
+      success: false,
+      error: err?.message || 'Database health check failed',
+      database: getDatabaseProviderInfo(),
+    });
   }
 });
 
-app.get('/api/images/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const meta = imageMetaStore[id];
+// ============================================================================
+// Authentication Session & Risk Management Endpoints
+// ============================================================================
 
-  if (meta && fs.existsSync(meta.filepath)) {
-    res.setHeader('Content-Type', meta.mimeType);
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.setHeader('Content-Length', meta.sizeBytes);
-    return fs.createReadStream(meta.filepath).pipe(res);
-  }
-
-  // Fallback: Check if file with prefix exists in DATA_UPLOADS_DIR
-  try {
-    const files = fs.readdirSync(DATA_UPLOADS_DIR);
-    const matched = files.find(f => f.startsWith(`${id}.`));
-    if (matched) {
-      const fullPath = path.join(DATA_UPLOADS_DIR, matched);
-      const ext = path.extname(matched).slice(1);
-      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
-      res.setHeader('Content-Type', mime);
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      return fs.createReadStream(fullPath).pipe(res);
-    }
-  } catch (e) {
-    // ignore
-  }
-
-  res.status(404).json({ success: false, error: 'Image not found.' });
-});
-
-app.delete('/api/images/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  const meta = imageMetaStore[id];
-
-  if (meta && fs.existsSync(meta.filepath)) {
+app.post(
+  '/api/auth/session',
+  authRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
     try {
-      fs.unlinkSync(meta.filepath);
-    } catch (e) {
-      console.warn('Failed to delete image file:', e);
+      const user = req.authUser!;
+      await ensureUserRow(req);
+
+      const requestedSessionId =
+        typeof req.body?.existingSessionId === 'string'
+          ? req.body.existingSessionId
+          : req.authSessionId || null;
+
+      const { session, risk } = await createOrRefreshUserSession({
+        user,
+        req,
+        existingSessionId: requestedSessionId,
+      });
+
+      const activeSessions = await listActiveUserSessions(user.uid);
+      res.json({
+        success: true,
+        data: {
+          sessionId: session.session_id,
+          deviceLabel: session.device_label,
+          ipMasked: session.ip_masked,
+          createdAt: session.created_at,
+          expiresAt: session.expires_at,
+          emailVerified: user.emailVerified,
+          risk,
+          activeSessionCount: activeSessions.length,
+          database: getDatabaseProviderInfo(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Session initialization failed:', err);
+      res.status(500).json({
+        success: false,
+        error: 'Failed to initialize secure session.',
+      });
     }
-    delete imageMetaStore[id];
-    saveImageMeta();
+  }
+);
+
+app.post(
+  '/api/auth/logout',
+  authRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const sessionId =
+        (typeof req.body?.sessionId === 'string' && req.body.sessionId) ||
+        req.authSessionId ||
+        '';
+      if (sessionId) {
+        await revokeUserSession(user.uid, sessionId);
+      }
+      await recordSecurityAuditEvent({
+        ownerUid: user.uid,
+        eventType: req.body?.reason === 'idle_timeout' ? 'idle_timeout_logout' : 'logout',
+        riskLevel: 'low',
+        deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+        ipMasked: maskIpAddress(extractClientIp(req)),
+      });
+      res.json({ success: true });
+    } catch (err: any) {
+      console.error('Logout error:', err);
+      res.status(500).json({ success: false, error: 'Failed to close session.' });
+    }
+  }
+);
+
+app.get(
+  '/api/security/overview',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const [sessions, auditLogs] = await Promise.all([
+        listActiveUserSessions(user.uid),
+        listRecentSecurityAuditLogs(user.uid),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          currentSessionId: req.authSessionId || null,
+          emailVerified: user.emailVerified,
+          database: getDatabaseProviderInfo(),
+          sessions: sessions.map((s) => ({
+            sessionId: s.session_id,
+            deviceLabel: s.device_label,
+            ipMasked: s.ip_masked,
+            riskLevel: s.risk_level,
+            riskReasons: safeJsonParse<string[]>(s.risk_reasons_json, []),
+            createdAt: s.created_at,
+            lastSeenAt: s.last_seen_at,
+            expiresAt: s.expires_at,
+            isCurrent: s.session_id === req.authSessionId,
+          })),
+          auditLogs: auditLogs.map((log) => ({
+            id: log.id,
+            eventType: log.event_type,
+            riskLevel: log.risk_level,
+            deviceLabel: log.device_label,
+            ipMasked: log.ip_masked,
+            details: safeJsonParse<Record<string, unknown>>(log.details_json, {}),
+            createdAt: log.created_at,
+          })),
+        },
+      });
+    } catch (err: any) {
+      console.error('Security overview error:', err);
+      res.status(500).json({ success: false, error: 'Failed to load security overview.' });
+    }
+  }
+);
+
+app.post(
+  '/api/security/sessions/:sessionId/revoke',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const { sessionId } = req.params;
+      if (!isValidEntityId(sessionId)) {
+        return res.status(400).json({ success: false, error: 'Invalid session ID.' });
+      }
+      const revoked = await revokeUserSession(user.uid, sessionId);
+      if (revoked) {
+        await recordSecurityAuditEvent({
+          ownerUid: user.uid,
+          eventType: 'session_revoked',
+          riskLevel: 'low',
+          deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+          ipMasked: maskIpAddress(extractClientIp(req)),
+          details: { revokedSessionId: sessionId.slice(0, 12) },
+        });
+      }
+      return res.json({ success: true, revoked });
+    } catch (err: any) {
+      console.error('Revoke session error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to revoke session.' });
+    }
+  }
+);
+
+app.post(
+  '/api/security/sessions/revoke-others',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const rawKeepId =
+        req.authSessionId ||
+        (typeof req.body?.currentSessionId === 'string' ? req.body.currentSessionId.trim() : '');
+      const keepId = isValidEntityId(rawKeepId) ? rawKeepId : '';
+      const count = keepId
+        ? await revokeOtherUserSessions(user.uid, keepId)
+        : 0;
+
+      await recordSecurityAuditEvent({
+        ownerUid: user.uid,
+        eventType: 'sessions_revoked_others',
+        riskLevel: 'low',
+        deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+        ipMasked: maskIpAddress(extractClientIp(req)),
+        details: { revokedCount: count },
+      });
+
+      return res.json({ success: true, revokedCount: count });
+    } catch (err: any) {
+      console.error('Revoke other sessions error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to revoke other sessions.' });
+    }
+  }
+);
+
+app.post(
+  '/api/security/audit',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const eventType = typeof req.body?.eventType === 'string' ? req.body.eventType.trim() : '';
+      if (!ALLOWED_CLIENT_AUDIT_EVENTS.has(eventType)) {
+        return res.status(400).json({ success: false, error: 'Unsupported audit event type.' });
+      }
+      const details =
+        req.body?.details && typeof req.body.details === 'object' && !Array.isArray(req.body.details)
+          ? (req.body.details as Record<string, unknown>)
+          : {};
+      await recordSecurityAuditEvent({
+        ownerUid: user.uid,
+        eventType,
+        riskLevel: 'low',
+        deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+        ipMasked: maskIpAddress(extractClientIp(req)),
+        details,
+      });
+      return res.json({ success: true });
+    } catch (err) {
+      console.error('Audit log error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to record audit event.' });
+    }
+  }
+);
+
+// ============================================================================
+// Workspace, Projects, Activities, Snapshots & Settings (Cloudflare D1)
+// ============================================================================
+
+app.get(
+  '/api/workspace',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const settings = await ensureUserRow(req);
+
+      const [projectRows, activityRows, snapshotRows] = await Promise.all([
+        queryD1<{ data_json: string }>(
+          `SELECT data_json FROM projects WHERE owner_uid = ? ORDER BY updated_at DESC`,
+          [user.uid]
+        ),
+        queryD1<{ data_json: string }>(
+          `SELECT data_json FROM activities WHERE owner_uid = ? ORDER BY timestamp DESC LIMIT ?`,
+          [user.uid, MAX_ACTIVITIES_PER_USER]
+        ),
+        queryD1<{ data_json: string }>(
+          `SELECT data_json FROM chapter_snapshots WHERE owner_uid = ? ORDER BY saved_at DESC LIMIT 500`,
+          [user.uid]
+        ),
+      ]);
+
+      const projects = projectRows
+        .map((r) => safeJsonParse<Project | null>(r.data_json, null))
+        .filter((p): p is Project => Boolean(p && p.id));
+      const activities = activityRows
+        .map((r) => safeJsonParse<Activity | null>(r.data_json, null))
+        .filter((a): a is Activity => Boolean(a && a.id));
+      const snapshots = snapshotRows
+        .map((r) => safeJsonParse<ChapterSnapshot | null>(r.data_json, null))
+        .filter((s): s is ChapterSnapshot => Boolean(s && s.id));
+
+      return res.json({
+        success: true,
+        data: {
+          projects,
+          activities,
+          snapshots,
+          settings,
+          database: getDatabaseProviderInfo(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Load workspace from D1 failed:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to load workspace from database.',
+      });
+    }
+  }
+);
+
+async function upsertProjectForOwner(ownerUid: string, rawProject: Project): Promise<Project> {
+  if (!rawProject || typeof rawProject !== 'object') {
+    throw new Error('Invalid project payload.');
+  }
+  const projectId =
+    typeof rawProject.id === 'string' && isValidEntityId(rawProject.id)
+      ? rawProject.id
+      : `proj-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+
+  // Verify ownership if project ID already exists
+  const existing = await queryOneD1<{ owner_uid: string }>(
+    `SELECT owner_uid FROM projects WHERE id = ?`,
+    [projectId]
+  );
+  if (existing && existing.owner_uid !== ownerUid) {
+    throw new Error('Permission denied for this project.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const computed = recalculateProjectProgress({
+    ...rawProject,
+    id: projectId,
+    title: String(rawProject.title || 'Untitled Project').trim().slice(0, 200),
+    createdAt: rawProject.createdAt || nowIso,
+    updatedAt: nowIso,
+  });
+
+  if (existing) {
+    await executeD1(
+      `UPDATE projects
+       SET title = ?, status = ?, template = ?, overall_completeness = ?,
+           current_word_count = ?, target_word_count = ?, is_favorite = ?,
+           is_archived = ?, data_json = ?, updated_at = ?
+       WHERE id = ? AND owner_uid = ?`,
+      [
+        computed.title,
+        computed.status,
+        computed.template,
+        computed.overallCompleteness,
+        computed.currentWordCount,
+        computed.targetWordCount,
+        computed.isFavorite ? 1 : 0,
+        computed.isArchived ? 1 : 0,
+        JSON.stringify(computed),
+        computed.updatedAt,
+        computed.id,
+        ownerUid,
+      ]
+    );
+  } else {
+    await executeD1(
+      `INSERT INTO projects
+        (id, owner_uid, title, status, template, overall_completeness, current_word_count, target_word_count, is_favorite, is_archived, data_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        computed.id,
+        ownerUid,
+        computed.title,
+        computed.status,
+        computed.template,
+        computed.overallCompleteness,
+        computed.currentWordCount,
+        computed.targetWordCount,
+        computed.isFavorite ? 1 : 0,
+        computed.isArchived ? 1 : 0,
+        JSON.stringify(computed),
+        computed.createdAt,
+        computed.updatedAt,
+      ]
+    );
+  }
+
+  return computed;
+}
+
+app.post(
+  '/api/projects',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const saved = await upsertProjectForOwner(req.authUser!.uid, req.body as Project);
+      return res.status(201).json({ success: true, data: saved });
+    } catch (err: any) {
+      const status = err?.message?.includes('Permission denied') ? 403 : 400;
+      return res.status(status).json({ success: false, error: err?.message || 'Failed to save project.' });
+    }
+  }
+);
+
+app.put(
+  '/api/projects/:id',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { id } = req.params;
+      if (!isValidEntityId(id)) {
+        return res.status(400).json({ success: false, error: 'Invalid project ID.' });
+      }
+      const saved = await upsertProjectForOwner(req.authUser!.uid, {
+        ...(req.body as Project),
+        id,
+      });
+      return res.json({ success: true, data: saved });
+    } catch (err: any) {
+      const status = err?.message?.includes('Permission denied') ? 403 : 400;
+      return res.status(status).json({ success: false, error: err?.message || 'Failed to update project.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/projects/:id',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { id } = req.params;
+      if (!isValidEntityId(id)) {
+        return res.status(400).json({ success: false, error: 'Invalid project ID.' });
+      }
+      const uid = req.authUser!.uid;
+      await executeD1(`DELETE FROM chapter_snapshots WHERE project_id = ? AND owner_uid = ?`, [
+        id,
+        uid,
+      ]);
+      await executeD1(`DELETE FROM projects WHERE id = ? AND owner_uid = ?`, [id, uid]);
+      return res.json({ success: true });
+    } catch (err: any) {
+      console.error('Delete project D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to delete project.' });
+    }
+  }
+);
+
+app.post(
+  '/api/activities',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.authUser!.uid;
+      const act = req.body as Activity;
+      if (!act || typeof act !== 'object') {
+        return res.status(400).json({ success: false, error: 'Invalid activity payload.' });
+      }
+      const id =
+        typeof act.id === 'string' && isValidEntityId(act.id)
+          ? act.id
+          : `act-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      const timestamp = act.timestamp || new Date().toISOString();
+      const normalized: Activity = { ...act, id, timestamp };
+
+      const existingAct = await queryOneD1<{ owner_uid: string }>(
+        `SELECT owner_uid FROM activities WHERE id = ?`,
+        [id]
+      );
+      if (existingAct && existingAct.owner_uid !== uid) {
+        return res.status(403).json({ success: false, error: 'Permission denied for this activity.' });
+      }
+
+      if (existingAct) {
+        await executeD1(
+          `UPDATE activities SET project_id = ?, timestamp = ?, data_json = ? WHERE id = ? AND owner_uid = ?`,
+          [String(act.projectId || ''), timestamp, JSON.stringify(normalized), id, uid]
+        );
+      } else {
+        await executeD1(
+          `INSERT INTO activities (id, owner_uid, project_id, timestamp, data_json)
+           VALUES (?, ?, ?, ?, ?)`,
+          [id, uid, String(act.projectId || ''), timestamp, JSON.stringify(normalized)]
+        );
+      }
+
+      await executeD1(
+        `DELETE FROM activities
+         WHERE owner_uid = ?
+           AND id NOT IN (
+             SELECT id FROM activities WHERE owner_uid = ? ORDER BY timestamp DESC LIMIT ?
+           )`,
+        [uid, uid, MAX_ACTIVITIES_PER_USER]
+      );
+
+      return res.status(201).json({ success: true, data: normalized });
+    } catch (err: any) {
+      console.error('Create activity D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to record activity.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/activities/:id',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { id } = req.params;
+      if (!isValidEntityId(id)) {
+        return res.status(400).json({ success: false, error: 'Invalid activity ID.' });
+      }
+      await executeD1(`DELETE FROM activities WHERE id = ? AND owner_uid = ?`, [
+        id,
+        req.authUser!.uid,
+      ]);
+      return res.json({ success: true });
+    } catch (err) {
+      console.error('Delete activity D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to delete activity.' });
+    }
+  }
+);
+
+app.post(
+  '/api/snapshots',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.authUser!.uid;
+      const snap = req.body as ChapterSnapshot;
+      if (!snap || typeof snap !== 'object' || !snap.projectId || !snap.chapterId) {
+        return res.status(400).json({ success: false, error: 'Invalid snapshot payload.' });
+      }
+      const id =
+        typeof snap.id === 'string' && isValidEntityId(snap.id)
+          ? snap.id
+          : `snap-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+      const nowIso = new Date().toISOString();
+      const normalized: ChapterSnapshot = {
+        ...snap,
+        id,
+        savedAt: snap.savedAt || nowIso,
+        createdAt: snap.createdAt || nowIso,
+      };
+
+      if (!isValidEntityId(snap.projectId) || !isValidEntityId(snap.chapterId)) {
+        return res.status(400).json({ success: false, error: 'Invalid project or chapter ID.' });
+      }
+      const projectOwner = await queryOneD1<{ owner_uid: string }>(
+        `SELECT owner_uid FROM projects WHERE id = ?`,
+        [snap.projectId]
+      );
+      if (projectOwner && projectOwner.owner_uid !== uid) {
+        return res.status(403).json({ success: false, error: 'Permission denied for this project.' });
+      }
+
+      const existingSnap = await queryOneD1<{ owner_uid: string }>(
+        `SELECT owner_uid FROM chapter_snapshots WHERE id = ?`,
+        [normalized.id]
+      );
+      if (existingSnap && existingSnap.owner_uid !== uid) {
+        return res.status(403).json({ success: false, error: 'Permission denied for this snapshot.' });
+      }
+
+      if (existingSnap) {
+        await executeD1(
+          `UPDATE chapter_snapshots
+           SET project_id = ?, chapter_id = ?, chapter_number = ?, title = ?, source = ?, label = ?, word_count = ?, data_json = ?, saved_at = ?, created_at = ?
+           WHERE id = ? AND owner_uid = ?`,
+          [
+            normalized.projectId,
+            normalized.chapterId,
+            Number(normalized.chapterNumber) || 1,
+            String(normalized.title || '').slice(0, 200),
+            normalized.source || 'manual',
+            normalized.label ? String(normalized.label).slice(0, 120) : null,
+            Number(normalized.wordCount) || 0,
+            JSON.stringify(normalized),
+            normalized.savedAt,
+            normalized.createdAt,
+            normalized.id,
+            uid,
+          ]
+        );
+      } else {
+        await executeD1(
+          `INSERT INTO chapter_snapshots
+            (id, owner_uid, project_id, chapter_id, chapter_number, title, source, label, word_count, data_json, saved_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            normalized.id,
+            uid,
+            normalized.projectId,
+            normalized.chapterId,
+            Number(normalized.chapterNumber) || 1,
+            String(normalized.title || '').slice(0, 200),
+            normalized.source || 'manual',
+            normalized.label ? String(normalized.label).slice(0, 120) : null,
+            Number(normalized.wordCount) || 0,
+            JSON.stringify(normalized),
+            normalized.savedAt,
+            normalized.createdAt,
+          ]
+        );
+      }
+
+      // Retain latest 30 snapshots per chapter per user
+      await executeD1(
+        `DELETE FROM chapter_snapshots
+         WHERE owner_uid = ? AND project_id = ? AND chapter_id = ?
+           AND id NOT IN (
+             SELECT id FROM chapter_snapshots
+             WHERE owner_uid = ? AND project_id = ? AND chapter_id = ?
+             ORDER BY saved_at DESC
+             LIMIT ?
+           )`,
+        [
+          uid,
+          normalized.projectId,
+          normalized.chapterId,
+          uid,
+          normalized.projectId,
+          normalized.chapterId,
+          MAX_SNAPSHOTS_PER_CHAPTER,
+        ]
+      );
+
+      return res.status(201).json({ success: true, data: normalized });
+    } catch (err) {
+      console.error('Create snapshot D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save chapter snapshot.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/snapshots/:id',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { id } = req.params;
+      if (!isValidEntityId(id)) {
+        return res.status(400).json({ success: false, error: 'Invalid snapshot ID.' });
+      }
+      await executeD1(`DELETE FROM chapter_snapshots WHERE id = ? AND owner_uid = ?`, [
+        id,
+        req.authUser!.uid,
+      ]);
+      return res.json({ success: true });
+    } catch (err) {
+      console.error('Delete snapshot D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to delete snapshot.' });
+    }
+  }
+);
+
+app.put(
+  '/api/settings',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const existingSettings = await ensureUserRow(req);
+      const merged = normalizeUserSettings(
+        { ...existingSettings, ...(req.body && typeof req.body === 'object' ? req.body : {}) },
+        user.displayName
+      );
+      const nowIso = new Date().toISOString();
+      await executeD1(`UPDATE users SET settings_json = ?, updated_at = ? WHERE uid = ?`, [
+        JSON.stringify(merged),
+        nowIso,
+        user.uid,
+      ]);
+      return res.json({ success: true, data: merged });
+    } catch (err) {
+      console.error('Update settings D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to save preferences.' });
+    }
+  }
+);
+
+app.post(
+  '/api/auto-input/parse',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const { input, activeProjectId } = req.body || {};
+    if (!input || typeof input !== 'string') {
+      return res.status(400).json({ success: false, error: 'Input text is required.' });
+    }
+    try {
+      const rows = await queryD1<{ data_json: string }>(
+        `SELECT data_json FROM projects WHERE owner_uid = ? ORDER BY updated_at DESC`,
+        [req.authUser!.uid]
+      );
+      const userProjects = rows
+        .map((r) => safeJsonParse<Project | null>(r.data_json, null))
+        .filter((p): p is Project => Boolean(p && p.id));
+      const result = parseAutomaticInput(input.slice(0, 5000), userProjects, activeProjectId);
+      return res.json({ success: true, data: result });
+    } catch (err) {
+      console.error('Auto-input parse error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to parse automatic input.' });
+    }
+  }
+);
+
+app.post(
+  '/api/workspace/import',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const body = req.body || {};
+      const rawProjects = Array.isArray(body.projects)
+        ? (body.projects as Project[])
+        : Array.isArray(body.data?.projects)
+        ? (body.data.projects as Project[])
+        : null;
+      if (!rawProjects) {
+        return res.status(400).json({ success: false, error: 'Invalid easywrite backup format.' });
+      }
+
+      const rawSnapshots = Array.isArray(body.snapshots)
+        ? (body.snapshots as ChapterSnapshot[])
+        : Array.isArray(body.data?.snapshots)
+        ? (body.data.snapshots as ChapterSnapshot[])
+        : [];
+      const rawActivities = Array.isArray(body.activities)
+        ? (body.activities as Activity[])
+        : Array.isArray(body.data?.activities)
+        ? (body.data.activities as Activity[])
+        : [];
+      const rawSettings = body.settings || body.data?.settings || null;
+
+      await ensureUserRow(req);
+
+      const savedProjects: Project[] = [];
+      const projectIdMap = new Map<string, string>();
+      for (const proj of rawProjects.slice(0, 200)) {
+        // If ID collides with another user, assign a new safe ID for the importing user
+        const candidateId =
+          typeof proj.id === 'string' && isValidEntityId(proj.id)
+            ? proj.id
+            : `proj-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+        const existing = await queryOneD1<{ owner_uid: string }>(
+          `SELECT owner_uid FROM projects WHERE id = ?`,
+          [candidateId]
+        );
+        const finalId =
+          existing && existing.owner_uid !== user.uid
+            ? `proj-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
+            : candidateId;
+
+        if (typeof proj.id === 'string') {
+          projectIdMap.set(proj.id, finalId);
+        }
+
+        const saved = await upsertProjectForOwner(user.uid, {
+          ...proj,
+          id: finalId,
+          chapters: (proj.chapters || []).map((ch) => ({ ...ch, projectId: finalId })),
+        });
+        savedProjects.push(saved);
+      }
+
+      for (const snap of rawSnapshots.slice(0, 400)) {
+        if (!snap?.id || !snap.projectId || !snap.chapterId || !isValidEntityId(snap.id)) continue;
+        const mappedProjectId = projectIdMap.get(snap.projectId) || snap.projectId;
+        const existingSnap = await queryOneD1<{ owner_uid: string }>(
+          `SELECT owner_uid FROM chapter_snapshots WHERE id = ?`,
+          [snap.id]
+        );
+        const finalSnapId =
+          existingSnap && existingSnap.owner_uid !== user.uid
+            ? `snap-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
+            : snap.id;
+        const nowIso = new Date().toISOString();
+        const normalizedSnap: ChapterSnapshot = {
+          ...snap,
+          id: finalSnapId,
+          projectId: mappedProjectId,
+          savedAt: snap.savedAt || nowIso,
+          createdAt: snap.createdAt || nowIso,
+        };
+
+        if (existingSnap && existingSnap.owner_uid === user.uid) {
+          await executeD1(
+            `UPDATE chapter_snapshots
+             SET project_id = ?, chapter_id = ?, chapter_number = ?, title = ?, source = ?, label = ?, word_count = ?, data_json = ?, saved_at = ?, created_at = ?
+             WHERE id = ? AND owner_uid = ?`,
+            [
+              normalizedSnap.projectId,
+              normalizedSnap.chapterId,
+              Number(normalizedSnap.chapterNumber) || 1,
+              String(normalizedSnap.title || '').slice(0, 200),
+              normalizedSnap.source || 'manual',
+              normalizedSnap.label ? String(normalizedSnap.label).slice(0, 120) : null,
+              Number(normalizedSnap.wordCount) || 0,
+              JSON.stringify(normalizedSnap),
+              normalizedSnap.savedAt,
+              normalizedSnap.createdAt,
+              finalSnapId,
+              user.uid,
+            ]
+          );
+        } else {
+          await executeD1(
+            `INSERT INTO chapter_snapshots
+              (id, owner_uid, project_id, chapter_id, chapter_number, title, source, label, word_count, data_json, saved_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              finalSnapId,
+              user.uid,
+              normalizedSnap.projectId,
+              normalizedSnap.chapterId,
+              Number(normalizedSnap.chapterNumber) || 1,
+              String(normalizedSnap.title || '').slice(0, 200),
+              normalizedSnap.source || 'manual',
+              normalizedSnap.label ? String(normalizedSnap.label).slice(0, 120) : null,
+              Number(normalizedSnap.wordCount) || 0,
+              JSON.stringify(normalizedSnap),
+              normalizedSnap.savedAt,
+              normalizedSnap.createdAt,
+            ]
+          );
+        }
+      }
+
+      for (const act of rawActivities.slice(0, MAX_ACTIVITIES_PER_USER)) {
+        if (!act?.id || !isValidEntityId(act.id)) continue;
+        const mappedProjectId = act.projectId
+          ? projectIdMap.get(act.projectId) || act.projectId
+          : '';
+        const existingAct = await queryOneD1<{ owner_uid: string }>(
+          `SELECT owner_uid FROM activities WHERE id = ?`,
+          [act.id]
+        );
+        const finalActId =
+          existingAct && existingAct.owner_uid !== user.uid
+            ? `act-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
+            : act.id;
+        const normalizedAct: Activity = {
+          ...act,
+          id: finalActId,
+          projectId: mappedProjectId,
+          timestamp: act.timestamp || new Date().toISOString(),
+        };
+
+        if (existingAct && existingAct.owner_uid === user.uid) {
+          await executeD1(
+            `UPDATE activities SET project_id = ?, timestamp = ?, data_json = ? WHERE id = ? AND owner_uid = ?`,
+            [
+              String(normalizedAct.projectId || ''),
+              normalizedAct.timestamp,
+              JSON.stringify(normalizedAct),
+              finalActId,
+              user.uid,
+            ]
+          );
+        } else {
+          await executeD1(
+            `INSERT INTO activities (id, owner_uid, project_id, timestamp, data_json)
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+              finalActId,
+              user.uid,
+              String(normalizedAct.projectId || ''),
+              normalizedAct.timestamp,
+              JSON.stringify(normalizedAct),
+            ]
+          );
+        }
+      }
+
+      if (rawSettings && typeof rawSettings === 'object') {
+        const currentSettings = await ensureUserRow(req);
+        const mergedSettings = normalizeUserSettings(
+          { ...currentSettings, ...rawSettings },
+          user.displayName
+        );
+        await executeD1(`UPDATE users SET settings_json = ?, updated_at = ? WHERE uid = ?`, [
+          JSON.stringify(mergedSettings),
+          new Date().toISOString(),
+          user.uid,
+        ]);
+      }
+
+      await recordSecurityAuditEvent({
+        ownerUid: user.uid,
+        eventType: 'backup_json_restored',
+        riskLevel: 'low',
+        deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+        ipMasked: maskIpAddress(extractClientIp(req)),
+        details: { projectCount: savedProjects.length },
+      });
+
+      return res.json({
+        success: true,
+        data: { importedProjects: savedProjects.length },
+      });
+    } catch (err: any) {
+      console.error('Import workspace D1 error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to restore workspace backup.' });
+    }
+  }
+);
+
+app.post(
+  '/api/workspace/reset',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const nowIso = new Date().toISOString();
+      const resetSettings = normalizeUserSettings(
+        {
+          ...defaultUserSettings,
+          authorName: user.displayName || defaultUserSettings.authorName,
+          penName: user.displayName || defaultUserSettings.penName,
+          loginDates: [],
+          workingDates: [],
+          bestLoginStreak: 0,
+          bestWorkingStreak: 0,
+        },
+        user.displayName
+      );
+
+      await executeD1(`DELETE FROM chapter_snapshots WHERE owner_uid = ?`, [user.uid]);
+      await executeD1(`DELETE FROM activities WHERE owner_uid = ?`, [user.uid]);
+      await executeD1(`DELETE FROM projects WHERE owner_uid = ?`, [user.uid]);
+      await executeD1(`UPDATE users SET settings_json = ?, updated_at = ? WHERE uid = ?`, [
+        JSON.stringify(resetSettings),
+        nowIso,
+        user.uid,
+      ]);
+
+      await recordSecurityAuditEvent({
+        ownerUid: user.uid,
+        eventType: 'workspace_reset',
+        riskLevel: 'medium',
+        deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+        ipMasked: maskIpAddress(extractClientIp(req)),
+      });
+
+      return res.json({ success: true });
+    } catch (err: any) {
+      console.error('Workspace D1 reset error:', err);
+      return res.status(500).json({ success: false, error: 'Failed to reset workspace data.' });
+    }
+  }
+);
+
+// ============================================================================
+// Image Storage & Management (ImageKit.io + D1 Ownership Registry)
+// ============================================================================
+
+app.get(
+  '/api/images/imagekit-auth',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (_req: AuthenticatedRequest, res: Response) => {
+    const activePrivateKey = (process.env.IMAGEKIT_PRIVATE_KEY || IMAGEKIT_PRIVATE_KEY).trim();
+    if (!activePrivateKey) {
+      return res.json({
+        success: true,
+        configured: false,
+        publicKey: IMAGEKIT_PUBLIC_KEY,
+        urlEndpoint: IMAGEKIT_URL_ENDPOINT,
+      });
+    }
+
+    const token = crypto.randomUUID();
+    const expire = Math.floor(Date.now() / 1000) + 60 * 30;
+    const signature = crypto
+      .createHmac('sha1', activePrivateKey)
+      .update(`${token}${expire}`)
+      .digest('hex');
+
+    return res.json({
+      success: true,
+      configured: true,
+      publicKey: IMAGEKIT_PUBLIC_KEY,
+      urlEndpoint: IMAGEKIT_URL_ENDPOINT,
+      token,
+      expire,
+      signature,
+    });
+  }
+);
+
+app.post(
+  '/api/images/upload',
+  uploadRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.authUser!.uid;
+      const { filename, dataBase64, entityType, entityId, altText } = req.body || {};
+
+      if (!dataBase64 || typeof dataBase64 !== 'string') {
+        return res.status(400).json({ success: false, error: 'Image data is required.' });
+      }
+
+      const cleanBase64 = dataBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
+      const buffer = Buffer.from(cleanBase64, 'base64');
+
+      const MAX_SIZE_BYTES = 10 * 1024 * 1024;
+      if (buffer.length === 0) {
+        return res.status(400).json({ success: false, error: 'Image file is empty.' });
+      }
+      if (buffer.length > MAX_SIZE_BYTES) {
+        return res.status(400).json({
+          success: false,
+          error: 'Image is too large. Please choose an image under 10 MB.',
+        });
+      }
+
+      let normalizedMime = '';
+      let ext = '';
+      if (buffer.length >= 4) {
+        if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+          normalizedMime = 'image/jpeg';
+          ext = 'jpg';
+        } else if (
+          buffer[0] === 0x89 &&
+          buffer[1] === 0x50 &&
+          buffer[2] === 0x4e &&
+          buffer[3] === 0x47
+        ) {
+          normalizedMime = 'image/png';
+          ext = 'png';
+        } else if (
+          buffer.length >= 12 &&
+          buffer.toString('utf-8', 0, 4) === 'RIFF' &&
+          buffer.toString('utf-8', 8, 12) === 'WEBP'
+        ) {
+          normalizedMime = 'image/webp';
+          ext = 'webp';
+        }
+      }
+
+      if (!ext) {
+        return res.status(400).json({
+          success: false,
+          error: 'Unsupported image format. Please upload JPG, PNG, or WEBP.',
+        });
+      }
+
+      const safeFileName = sanitizeImageFilename(filename, ext);
+      const safeAltText =
+        typeof altText === 'string' && altText.trim()
+          ? altText.trim().slice(0, 300)
+          : safeFileName;
+
+      const activePrivateKey = (process.env.IMAGEKIT_PRIVATE_KEY || IMAGEKIT_PRIVATE_KEY).trim();
+      if (!activePrivateKey) {
+        return res.status(503).json({
+          success: false,
+          error:
+            'ImageKit.io storage is not configured on the server. Please set IMAGEKIT_PRIVATE_KEY in environment secrets.',
+        });
+      }
+
+      const formData = new FormData();
+      const blob = new Blob([buffer], { type: normalizedMime });
+      formData.append('file', blob, safeFileName);
+      formData.append('fileName', safeFileName);
+      formData.append('folder', getImageKitFolder(entityType));
+      formData.append('useUniqueFileName', 'true');
+      formData.append(
+        'tags',
+        entityType === 'project_cover'
+          ? 'easywrite,cover'
+          : entityType === 'character_illustration'
+          ? 'easywrite,character'
+          : 'easywrite'
+      );
+
+      const authToken = Buffer.from(`${activePrivateKey}:`).toString('base64');
+      const ikResponse = await fetch(IMAGEKIT_UPLOAD_API, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${authToken}`,
+        },
+        body: formData,
+      });
+
+      const ikJson = (await ikResponse.json().catch(() => ({}))) as {
+        fileId?: string;
+        url?: string;
+        name?: string;
+        size?: number;
+        message?: string;
+      };
+
+      if (!ikResponse.ok || !ikJson.fileId || !ikJson.url) {
+        console.error('ImageKit upload rejected:', ikResponse.status, ikJson.message || 'Unknown error');
+        return res.status(502).json({
+          success: false,
+          error: ikJson.message || 'ImageKit upload failed. Please check your ImageKit configuration.',
+        });
+      }
+
+      let deliveryUrl = ikJson.url;
+      try {
+        const parsedReturned = new URL(ikJson.url);
+        const parsedEndpoint = new URL(IMAGEKIT_URL_ENDPOINT);
+        if (parsedReturned.origin !== parsedEndpoint.origin) {
+          deliveryUrl = `${IMAGEKIT_URL_ENDPOINT}${parsedReturned.pathname}`;
+        }
+      } catch {
+        // keep ikJson.url
+      }
+
+      const nowIso = new Date().toISOString();
+      await executeD1(
+        `INSERT OR REPLACE INTO image_assets
+          (id, owner_uid, storage_provider, url, filename, mime_type, size_bytes, entity_type, entity_id, created_at)
+         VALUES (?, ?, 'imagekit', ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          ikJson.fileId,
+          uid,
+          deliveryUrl,
+          ikJson.name || safeFileName,
+          normalizedMime,
+          ikJson.size || buffer.length,
+          typeof entityType === 'string' ? entityType.slice(0, 64) : '',
+          typeof entityId === 'string' ? entityId.slice(0, 128) : '',
+          nowIso,
+        ]
+      );
+
+      return res.status(201).json({
+        success: true,
+        storageProvider: 'imagekit',
+        image: {
+          id: ikJson.fileId,
+          url: deliveryUrl,
+          filename: ikJson.name || safeFileName,
+          mimeType: normalizedMime,
+          sizeBytes: ikJson.size || buffer.length,
+          uploadedAt: nowIso,
+          altText: safeAltText,
+          storageProvider: 'imagekit',
+        },
+      });
+    } catch (err: any) {
+      console.error('Image upload error:', err);
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to process image.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/images/:id',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUser!.uid;
+    const { id } = req.params;
+    if (!isValidEntityId(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid image ID.' });
+    }
+
+    // Fail-closed ownership check before allowing any ImageKit deletion
+    const asset = await queryOneD1<{ owner_uid: string }>(
+      `SELECT owner_uid FROM image_assets WHERE id = ?`,
+      [id]
+    );
+    if (asset && asset.owner_uid !== uid) {
+      return res.status(403).json({ success: false, error: 'You do not own this image asset.' });
+    }
+    if (!asset) {
+      // Allow deleting legacy pre-D1 image only if it is referenced in one of this user's projects
+      const legacyRef = await queryOneD1<{ id: string }>(
+        `SELECT id FROM projects WHERE owner_uid = ? AND data_json LIKE ? LIMIT 1`,
+        [uid, `%"id":"${id}"%`]
+      );
+      if (!legacyRef) {
+        return res.status(404).json({ success: false, error: 'Image asset not found for this account.' });
+      }
+    }
+
+    const activePrivateKey = (process.env.IMAGEKIT_PRIVATE_KEY || IMAGEKIT_PRIVATE_KEY).trim();
+    if (activePrivateKey && !id.startsWith('img-')) {
+      try {
+        const authToken = Buffer.from(`${activePrivateKey}:`).toString('base64');
+        const ikDeleteResp = await fetch(`${IMAGEKIT_FILES_API}/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Basic ${authToken}`,
+          },
+        });
+        if (!ikDeleteResp.ok && ikDeleteResp.status !== 404) {
+          console.warn('ImageKit delete returned non-OK status:', ikDeleteResp.status);
+        }
+      } catch (err) {
+        console.warn('Failed to delete image from ImageKit:', err);
+      }
+    }
+
+    await executeD1(`DELETE FROM image_assets WHERE id = ? AND owner_uid = ?`, [id, uid]);
     return res.json({ success: true });
   }
-
-  try {
-    const files = fs.readdirSync(DATA_UPLOADS_DIR);
-    const matched = files.find(f => f.startsWith(`${id}.`));
-    if (matched) {
-      fs.unlinkSync(path.join(DATA_UPLOADS_DIR, matched));
-    }
-    delete imageMetaStore[id];
-    saveImageMeta();
-  } catch (e) {
-    // ignore
-  }
-
-  res.json({ success: true });
-});
-
-// Backup Export & Import
-app.get('/api/export', (req: Request, res: Response) => {
-  res.json({
-    app: 'easywrite',
-    version: '1.0.0',
-    exportedAt: new Date().toISOString(),
-    data: store,
-  });
-});
-
-app.post('/api/import', (req: Request, res: Response) => {
-  const payload = req.body;
-  if (!payload || !payload.data || !Array.isArray(payload.data.projects)) {
-    return res.status(400).json({ success: false, error: 'Invalid easywrite backup format' });
-  }
-
-  store = {
-    projects: payload.data.projects.map((p: Project) => recalculateProjectProgress(p)),
-    activities: Array.isArray(payload.data.activities) ? payload.data.activities : store.activities,
-    settings: payload.data.settings ? { ...defaultUserSettings, ...payload.data.settings } : store.settings,
-  };
-  saveStore();
-  broadcast('store:imported', store);
-  res.json({ success: true, data: store });
-});
+);
 
 // Create HTTP server
 const server = http.createServer(app);
 
-// WebSocket server setup
-const wss = new WebSocketServer({ server, path: '/ws' });
-
-wss.on('connection', (ws: WebSocket, req) => {
-  const clientId = `user-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-  const colorIndex = Math.floor(Math.random() * COLLABORATOR_COLORS.length);
-  const userColor = COLLABORATOR_COLORS[colorIndex];
-
-  const collaborator: CollaboratorPresence = {
-    id: clientId,
-    name: `Writer #${clientId.slice(-4)}`,
-    color: userColor,
-    lastSeen: Date.now(),
-  };
-
-  activeCollaborators.set(clientId, { ws, info: collaborator });
-
-  // Send init welcome with assigned ID and full active presence
-  ws.send(JSON.stringify({
-    event: 'init',
-    payload: {
-      currentUser: collaborator,
-      collaborators: getCollaboratorsList(),
-    },
-  }));
-
-  // Broadcast presence update to others
-  broadcast('presence:joined', collaborator, clientId);
-
-  ws.on('message', (message: string) => {
-    try {
-      const data = JSON.parse(message.toString());
-      const { event, payload } = data;
-
-      switch (event) {
-        case 'presence:update':
-          if (activeCollaborators.has(clientId)) {
-            const current = activeCollaborators.get(clientId)!;
-            current.info = { ...current.info, ...payload, lastSeen: Date.now() };
-            broadcast('presence:sync', getCollaboratorsList());
-          }
-          break;
-
-        case 'project:mutate':
-          // Re-broadcast mutation to all other connected tabs
-          broadcast('project:updated', payload, clientId);
-          break;
-
-        case 'chapter:typing':
-          broadcast('chapter:typing', { ...payload, userId: clientId }, clientId);
-          break;
-
-        default:
-          break;
-      }
-    } catch (err) {
-      console.error('WS message error:', err);
-    }
-  });
-
-  ws.on('close', () => {
-    activeCollaborators.delete(clientId);
-    broadcast('presence:left', { id: clientId });
-    broadcast('presence:sync', getCollaboratorsList());
-  });
-
-  ws.on('error', (err) => {
-    console.error(`WS error for client ${clientId}:`, err);
-  });
-});
-
 // Vite or Static handling
 async function startServer() {
+  try {
+    await ensureD1Schema();
+    const dbInfo = getDatabaseProviderInfo();
+    console.log(
+      `easywrite database initialized (${dbInfo.provider}${
+        dbInfo.databaseIdMasked ? ` ${dbInfo.databaseIdMasked}` : ''
+      })`
+    );
+  } catch (err) {
+    console.error('Database initialization warning:', err);
+  }
+
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
@@ -593,7 +1404,7 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   }

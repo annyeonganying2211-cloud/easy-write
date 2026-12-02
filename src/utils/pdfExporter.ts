@@ -12,11 +12,19 @@ import {
 } from './i18n';
 import {
   extractPlainTextFromHtml,
-  getParagraphGapPx,
-  normalizeChapterFormatting,
   plainTextToRichHtml,
   sanitizeRichHtml,
 } from './richText';
+import {
+  DEFAULT_EXPORT_CUSTOMIZATION,
+  EffectiveExportFormatting,
+  ExportCustomization,
+  getCoverSizeWidthFactor,
+  getPageMarginsMm,
+  loadImageForExport,
+  PAGE_SIZE_MAP,
+  resolveEffectiveExportFormatting,
+} from './exportCustomization';
 
 export type PdfExportMode = 'full' | 'draft-only';
 
@@ -37,18 +45,10 @@ export interface ExportProjectPdfOptions {
   includeCoverPage: boolean;
   includeImages: boolean;
   sections: PdfExportSections;
+  customization?: Partial<ExportCustomization>;
   t: (key: TranslationKey) => string;
 }
 
-// A4 Portrait dimensions & comfortable book-reading margins (in mm)
-const PAGE_WIDTH = 210;
-const PAGE_HEIGHT = 297;
-const MARGIN_LEFT = 24;
-const MARGIN_RIGHT = 24;
-const MARGIN_TOP = 25;
-const MARGIN_BOTTOM = 24;
-const CONTENT_WIDTH = PAGE_WIDTH - MARGIN_LEFT - MARGIN_RIGHT; // 162mm
-const CONTENT_BOTTOM = PAGE_HEIGHT - MARGIN_BOTTOM; // 273mm
 const PT_TO_MM = 0.352778;
 const PX_TO_MM = 0.264583;
 
@@ -71,13 +71,6 @@ interface ParsedBlock {
   marginLeftMm: number;
   listPrefix?: string;
   runs: TextRun[];
-}
-
-interface LoadedImage {
-  dataUrl: string;
-  format: 'JPEG' | 'PNG';
-  width: number;
-  height: number;
 }
 
 /**
@@ -134,98 +127,6 @@ function getChapterDraftSource(ch: Chapter): { html?: string; plain: string } {
   return { html: undefined, plain: '' };
 }
 
-/**
- * Loads an image URL or data URI and converts it via an offscreen canvas
- * into a JPEG/PNG data URL that jsPDF supports reliably (including WebP).
- * Optionally crops to a target aspect ratio (e.g. 512/800 for book covers or 1/1 for portraits).
- */
-async function loadImageForPdf(
-  src: string,
-  cropAspectRatio?: number,
-  maxDim = 1200
-): Promise<LoadedImage | null> {
-  if (!src) return null;
-
-  const loadHtmlImage = (url: string, withCors: boolean): Promise<HTMLImageElement> =>
-    new Promise((resolve, reject) => {
-      const img = new Image();
-      if (withCors) {
-        img.crossOrigin = 'anonymous';
-      }
-      img.referrerPolicy = 'no-referrer';
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('Image load failed'));
-      img.src = url;
-    });
-
-  let img: HTMLImageElement | null = null;
-  let objectUrlToRevoke: string | null = null;
-
-  try {
-    if (src.startsWith('data:')) {
-      img = await loadHtmlImage(src, false);
-    } else {
-      try {
-        img = await loadHtmlImage(src, true);
-      } catch {
-        // Fallback: fetch as blob (handles same-origin / redirect / CORS headers cleanly)
-        const resp = await fetch(src);
-        if (!resp.ok) return null;
-        const blob = await resp.blob();
-        objectUrlToRevoke = URL.createObjectURL(blob);
-        img = await loadHtmlImage(objectUrlToRevoke, false);
-      }
-    }
-
-    if (!img || !img.naturalWidth || !img.naturalHeight) {
-      return null;
-    }
-
-    const natW = img.naturalWidth;
-    const natH = img.naturalHeight;
-
-    let sx = 0;
-    let sy = 0;
-    let sw = natW;
-    let sh = natH;
-
-    if (cropAspectRatio && cropAspectRatio > 0) {
-      const srcAspect = natW / natH;
-      if (srcAspect > cropAspectRatio) {
-        sw = Math.round(natH * cropAspectRatio);
-        sx = Math.round((natW - sw) / 2);
-      } else if (srcAspect < cropAspectRatio) {
-        sh = Math.round(natW / cropAspectRatio);
-        sy = Math.round((natH - sh) / 2);
-      }
-    }
-
-    // Cap pixel dimensions so generated PDF stays crisp yet fast & lightweight
-    const scale = Math.min(1, maxDim / Math.max(sw, sh));
-    const outW = Math.max(1, Math.round(sw * scale));
-    const outH = Math.max(1, Math.round(sh * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, outW, outH);
-    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
-
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    return { dataUrl, format: 'JPEG', width: outW, height: outH };
-  } catch {
-    return null;
-  } finally {
-    if (objectUrlToRevoke) {
-      URL.revokeObjectURL(objectUrlToRevoke);
-    }
-  }
-}
-
 function parsePxValue(raw?: string | null): number | null {
   if (!raw) return null;
   const match = raw.trim().match(/^(\d+(?:\.\d+)?)px$/i);
@@ -249,7 +150,7 @@ function parseAlign(el: HTMLElement, fallback: TextAlignment): TextAlignment {
 function parseRichContentToBlocks(
   rawHtml: string | undefined,
   fallbackPlain: string,
-  fmt: ChapterFormatting
+  fmt: EffectiveExportFormatting
 ): ParsedBlock[] {
   const safeHtml =
     rawHtml && rawHtml.trim() ? sanitizeRichHtml(rawHtml) : plainTextToRichHtml(fallbackPlain);
@@ -385,8 +286,11 @@ function parseRichContentToBlocks(
       const idx = paragraphCounter++;
       const explicitIndentPx = parsePxValue(el.style?.textIndent);
       const isMarkedIndented = el.getAttribute('data-indented') === 'true';
-      const indentPx =
-        explicitIndentPx !== null
+      const indentPx = fmt.hasIndentOverride
+        ? idx > 0 || isMarkedIndented
+          ? fmt.firstLineIndentPx
+          : 0
+        : explicitIndentPx !== null
           ? explicitIndentPx
           : isMarkedIndented || idx > 0
             ? fmt.firstLineIndentPx
@@ -395,7 +299,7 @@ function parseRichContentToBlocks(
 
       blocks.push({
         kind: 'paragraph',
-        align: parseAlign(el, fmt.textAlign),
+        align: fmt.hasAlignOverride ? fmt.textAlign : parseAlign(el, fmt.textAlign),
         firstLineIndentMm: indentPx * PX_TO_MM,
         marginLeftMm: marginLeftPx * PX_TO_MM,
         runs,
@@ -446,31 +350,57 @@ class PdfComposer {
   doc: jsPDF;
   y: number;
   hasCoverPage: boolean;
+  customization: ExportCustomization;
+  pageWidth: number;
+  pageHeight: number;
+  marginLeft: number;
+  marginRight: number;
+  marginTop: number;
+  marginBottom: number;
+  contentWidth: number;
+  contentBottom: number;
 
-  constructor(hasCoverPage: boolean) {
+  constructor(hasCoverPage: boolean, customization: ExportCustomization) {
+    this.customization = customization;
+    const dims = PAGE_SIZE_MAP[customization.pageSize] || PAGE_SIZE_MAP.a4;
+    const margins = getPageMarginsMm(customization.pageSize, customization.marginPreset);
+
+    this.pageWidth = dims.width;
+    this.pageHeight = dims.height;
+    this.marginLeft = margins.left;
+    this.marginRight = margins.right;
+    this.marginTop = margins.top;
+    this.marginBottom = margins.bottom;
+    this.contentWidth = this.pageWidth - this.marginLeft - this.marginRight;
+    this.contentBottom = this.pageHeight - this.marginBottom;
+
     this.doc = new jsPDF({
       orientation: 'portrait',
       unit: 'mm',
-      format: 'a4',
+      format: [this.pageWidth, this.pageHeight],
       compress: true,
     });
-    this.y = MARGIN_TOP;
+    this.y = this.marginTop;
     this.hasCoverPage = hasCoverPage;
   }
 
   newPage() {
-    this.doc.addPage();
-    this.y = MARGIN_TOP;
+    this.doc.addPage([this.pageWidth, this.pageHeight], 'portrait');
+    this.y = this.marginTop;
   }
 
   ensureSpace(neededMm: number) {
-    if (this.y + neededMm > CONTENT_BOTTOM) {
+    if (this.y + neededMm > this.contentBottom) {
       this.newPage();
     }
   }
 
-  drawHorizontalRule(color: [number, number, number] = [212, 212, 212], widthMm = CONTENT_WIDTH, centered = false) {
-    const x1 = centered ? (PAGE_WIDTH - widthMm) / 2 : MARGIN_LEFT;
+  drawHorizontalRule(
+    color: [number, number, number] = [212, 212, 212],
+    widthMm = this.contentWidth,
+    centered = false
+  ) {
+    const x1 = centered ? (this.pageWidth - widthMm) / 2 : this.marginLeft;
     this.doc.setDrawColor(color[0], color[1], color[2]);
     this.doc.setLineWidth(0.25);
     this.doc.line(x1, this.y, x1 + widthMm, this.y);
@@ -498,8 +428,8 @@ class PdfComposer {
     const sizePt = options.sizePt ?? 10;
     const lineHeight = options.lineHeight ?? 1.45;
     const color = options.color ?? [38, 38, 38];
-    const x = options.x ?? MARGIN_LEFT;
-    const maxWidth = options.maxWidth ?? CONTENT_WIDTH;
+    const x = options.x ?? this.marginLeft;
+    const maxWidth = options.maxWidth ?? this.contentWidth;
     const align = options.align ?? 'left';
     const lineStep = sizePt * PT_TO_MM * lineHeight;
 
@@ -534,7 +464,7 @@ class PdfComposer {
     this.doc.setFont('times', 'bold');
     this.doc.setFontSize(15);
     this.doc.setTextColor(23, 23, 23);
-    this.doc.text(normalizePdfText(title), MARGIN_LEFT, this.y + 4.5);
+    this.doc.text(normalizePdfText(title), this.marginLeft, this.y + 4.5);
     this.y += 6.5;
     this.drawHorizontalRule([205, 205, 205]);
     this.y += 5;
@@ -543,23 +473,22 @@ class PdfComposer {
   /**
    * Renders rich formatted chapter prose respecting exact font family, size,
    * line spacing, paragraph spacing, alignment, first-line indent, bold/italic/underline/strike,
-   * blockquotes, and lists.
+   * blockquotes, and lists — merged with user's Customize Menu overrides.
    */
   renderChapterProse(
     rawHtml: string | undefined,
     fallbackPlain: string,
     rawFormatting?: Partial<ChapterFormatting>
   ) {
-    const fmt = normalizeChapterFormatting(rawFormatting);
+    const fmt = resolveEffectiveExportFormatting(rawFormatting, this.customization);
     const blocks = parseRichContentToBlocks(rawHtml, fallbackPlain, fmt);
     if (blocks.length === 0) return;
 
     const baseFont = mapFontFamily(fmt.fontFamily);
-    // Map editor px (12..24, default 16) to comfortable print pt (9.5..16, default 12pt)
-    const fontSizePt = Math.min(16, Math.max(9.5, Number((fmt.fontSizePx * 0.75).toFixed(1))));
+    const fontSizePt = fmt.fontSizePt;
     const ascentMm = fontSizePt * PT_TO_MM * 0.78;
     const lineStepMm = fontSizePt * PT_TO_MM * fmt.lineHeight;
-    const paraGapMm = Math.max(1.5, getParagraphGapPx(fmt.paragraphSpacing) * PX_TO_MM);
+    const paraGapMm = Math.max(1.5, fmt.paragraphGapPx * PX_TO_MM);
 
     const measureToken = (token: Omit<StyledToken, 'width'>): number => {
       this.doc.setFont(baseFont, getFontStyle(token.bold, token.italic));
@@ -600,8 +529,8 @@ class PdfComposer {
 
     for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
       const block = blocks[bIdx];
-      const blockLeft = MARGIN_LEFT + Math.min(block.marginLeftMm, CONTENT_WIDTH * 0.45);
-      const blockWidth = Math.max(40, PAGE_WIDTH - MARGIN_RIGHT - blockLeft);
+      const blockLeft = this.marginLeft + Math.min(block.marginLeftMm, this.contentWidth * 0.45);
+      const blockWidth = Math.max(36, this.pageWidth - this.marginRight - blockLeft);
       const firstLineIndent =
         block.kind === 'paragraph'
           ? Math.min(block.firstLineIndentMm, blockWidth * 0.35)
@@ -805,40 +734,105 @@ class PdfComposer {
       this.doc.setFont('helvetica', 'normal');
       this.doc.setFontSize(8.5);
       this.doc.setTextColor(145, 145, 145);
-      this.doc.text(String(displayNumber), PAGE_WIDTH / 2, PAGE_HEIGHT - 12, {
-        align: 'center',
-      });
+      this.doc.text(
+        String(displayNumber),
+        this.pageWidth / 2,
+        this.pageHeight - Math.max(9, this.marginBottom * 0.5),
+        {
+          align: 'center',
+        }
+      );
       displayNumber++;
     }
   }
 }
 
 /**
- * Renders Page 1 Cover:
- * - If an uploaded cover image exists, fills the entire A4 Page 1 edge-to-edge (0,0 -> 210x297mm)
- *   with NO overlay text so title, slogan, and story details appear cleanly on Page 2.
- * - Returns true if a full-bleed cover image was rendered on Page 1.
+ * Renders Page 1 Cover honoring user's coverSize & coverFit customization:
+ * - 'full-bleed': fills entire Page 1 edge-to-edge (or centered full-page fit if coverFit='contain')
+ * - 'large' / 'medium' / 'compact': centered framed book cover sized to the selected percentage
+ * Returns true if an uploaded cover image was rendered on Page 1.
  */
 async function renderCoverPage(
   composer: PdfComposer,
   project: Project,
   authorByline: string
 ): Promise<boolean> {
-  const { doc } = composer;
-  const loadedCover = project.coverImage
-    ? await loadImageForPdf(project.coverImage, PAGE_WIDTH / PAGE_HEIGHT, 1800)
-    : null;
+  const { doc, pageWidth, pageHeight, contentWidth, marginTop, marginBottom, customization } =
+    composer;
+  const { coverSize, coverFit } = customization;
 
-  if (loadedCover) {
-    doc.addImage(loadedCover.dataUrl, loadedCover.format, 0, 0, PAGE_WIDTH, PAGE_HEIGHT);
-    return true;
+  if (project.coverImage) {
+    if (coverSize === 'full-bleed') {
+      const loadedCover = await loadImageForExport(
+        project.coverImage,
+        coverFit === 'cover' ? pageWidth / pageHeight : undefined,
+        1800
+      );
+      if (loadedCover) {
+        if (coverFit === 'cover') {
+          doc.addImage(loadedCover.dataUrl, loadedCover.format, 0, 0, pageWidth, pageHeight);
+        } else {
+          const imgAspect = loadedCover.width / loadedCover.height;
+          const pageAspect = pageWidth / pageHeight;
+          let drawW = pageWidth;
+          let drawH = pageHeight;
+          if (imgAspect > pageAspect) {
+            drawH = pageWidth / imgAspect;
+          } else {
+            drawW = pageHeight * imgAspect;
+          }
+          const drawX = (pageWidth - drawW) / 2;
+          const drawY = (pageHeight - drawH) / 2;
+          doc.addImage(loadedCover.dataUrl, loadedCover.format, drawX, drawY, drawW, drawH);
+        }
+        return true;
+      }
+    } else {
+      const widthFactor = getCoverSizeWidthFactor(coverSize);
+      const maxBoxW = contentWidth * widthFactor;
+      const maxBoxH = (pageHeight - marginTop - marginBottom) * 0.88;
+      const targetBookAspect = 512 / 800;
+
+      const loadedCover = await loadImageForExport(
+        project.coverImage,
+        coverFit === 'cover' ? targetBookAspect : undefined,
+        1600
+      );
+
+      if (loadedCover) {
+        const aspect = coverFit === 'cover' ? targetBookAspect : loadedCover.width / loadedCover.height;
+        let drawW = maxBoxW;
+        let drawH = drawW / aspect;
+        if (drawH > maxBoxH) {
+          drawH = maxBoxH;
+          drawW = drawH * aspect;
+        }
+        const drawX = (pageWidth - drawW) / 2;
+        const drawY = (pageHeight - drawH) / 2;
+
+        doc.addImage(loadedCover.dataUrl, loadedCover.format, drawX, drawY, drawW, drawH);
+        doc.setDrawColor(215, 215, 215);
+        doc.setLineWidth(0.3);
+        doc.rect(drawX, drawY, drawW, drawH);
+        return true;
+      }
+    }
   }
 
   // Fallback framed typographic cover when no cover image has been uploaded
-  const frameH = 190;
-  const frameW = frameH * (512 / 800); // ~121.6mm
-  const frameX = (PAGE_WIDTH - frameW) / 2;
-  const frameY = (PAGE_HEIGHT - frameH) / 2;
+  const sizeScale =
+    coverSize === 'compact' ? 0.65 : coverSize === 'medium' ? 0.8 : coverSize === 'large' ? 0.92 : 1;
+  const maxFrameH = (pageHeight - marginTop - marginBottom) * 0.82 * sizeScale;
+  const maxFrameW = contentWidth * 0.88 * sizeScale;
+  let frameH = Math.min(190, maxFrameH);
+  let frameW = frameH * (512 / 800);
+  if (frameW > maxFrameW) {
+    frameW = maxFrameW;
+    frameH = frameW / (512 / 800);
+  }
+  const frameX = (pageWidth - frameW) / 2;
+  const frameY = (pageHeight - frameH) / 2;
 
   doc.setFillColor(250, 249, 246);
   doc.setDrawColor(195, 195, 195);
@@ -850,21 +844,21 @@ async function renderCoverPage(
   doc.rect(frameX + 4, frameY + 4, frameW - 8, frameH - 8);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
+  doc.setFontSize(8.5);
   doc.setTextColor(135, 135, 135);
-  doc.text(normalizePdfText(project.genre || '').toUpperCase(), PAGE_WIDTH / 2, frameY + 22, {
+  doc.text(normalizePdfText(project.genre || '').toUpperCase(), pageWidth / 2, frameY + Math.min(22, frameH * 0.14), {
     align: 'center',
   });
 
-  composer.y = frameY + frameH * 0.4;
+  composer.y = frameY + frameH * 0.38;
   composer.drawPlainWrapped(project.title, {
     font: 'times',
     style: 'bold',
-    sizePt: 24,
+    sizePt: Math.max(15, Math.min(24, Math.round(frameW * 0.18))),
     lineHeight: 1.25,
     color: [23, 23, 23],
-    x: frameX + 12,
-    maxWidth: frameW - 24,
+    x: frameX + 10,
+    maxWidth: Math.max(30, frameW - 20),
     align: 'center',
     spaceAfterMm: 4,
   });
@@ -873,23 +867,24 @@ async function renderCoverPage(
     composer.drawPlainWrapped(project.subtitle, {
       font: 'times',
       style: 'italic',
-      sizePt: 11.5,
+      sizePt: Math.max(9.5, Math.min(11.5, Math.round(frameW * 0.095))),
       lineHeight: 1.45,
       color: [100, 100, 100],
-      x: frameX + 14,
-      maxWidth: frameW - 28,
+      x: frameX + 12,
+      maxWidth: Math.max(30, frameW - 24),
       align: 'center',
     });
   }
 
   doc.setDrawColor(175, 175, 175);
   doc.setLineWidth(0.25);
-  doc.line(PAGE_WIDTH / 2 - 12, frameY + frameH - 30, PAGE_WIDTH / 2 + 12, frameY + frameH - 30);
+  const ruleHalf = Math.min(12, frameW * 0.12);
+  doc.line(pageWidth / 2 - ruleHalf, frameY + frameH - 26, pageWidth / 2 + ruleHalf, frameY + frameH - 26);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10);
+  doc.setFontSize(9.5);
   doc.setTextColor(82, 82, 82);
-  doc.text(normalizePdfText(authorByline).toUpperCase(), PAGE_WIDTH / 2, frameY + frameH - 21, {
+  doc.text(normalizePdfText(authorByline).toUpperCase(), pageWidth / 2, frameY + frameH - 18, {
     align: 'center',
   });
 
@@ -897,7 +892,7 @@ async function renderCoverPage(
 }
 
 /**
- * Renders Page 2 dedicated Title & Story Information page (used after a full-bleed cover
+ * Renders Page 2 dedicated Title & Story Information page (used after a cover image
  * on Page 1 in Draft-Only mode so title, slogan, author, and metadata sit cleanly on Page 2).
  */
 function renderDraftTitleInfoPage(
@@ -909,10 +904,10 @@ function renderDraftTitleInfoPage(
   t: (key: TranslationKey) => string
 ) {
   const dateLocale = language === 'id' ? 'id-ID' : 'en-US';
-  const { doc } = composer;
+  const { doc, pageWidth, pageHeight, marginLeft, marginRight, marginBottom, contentWidth } =
+    composer;
 
-  // Position title block elegantly in upper-middle editorial sweet spot
-  composer.y = 76;
+  composer.y = Math.max(composer.marginTop + 16, pageHeight * 0.25);
 
   if (project.genre) {
     composer.drawPlainWrapped(project.genre.toUpperCase(), {
@@ -929,7 +924,7 @@ function renderDraftTitleInfoPage(
   composer.drawPlainWrapped(project.title, {
     font: 'times',
     style: 'bold',
-    sizePt: 27,
+    sizePt: pageWidth < 160 ? 22 : 27,
     lineHeight: 1.22,
     color: [23, 23, 23],
     align: 'center',
@@ -937,27 +932,28 @@ function renderDraftTitleInfoPage(
   });
 
   if (project.subtitle) {
+    const pad = Math.min(10, contentWidth * 0.08);
     composer.drawPlainWrapped(project.subtitle, {
       font: 'times',
       style: 'italic',
-      sizePt: 13.5,
+      sizePt: pageWidth < 160 ? 11.5 : 13.5,
       lineHeight: 1.45,
       color: [96, 96, 96],
-      x: MARGIN_LEFT + 10,
-      maxWidth: CONTENT_WIDTH - 20,
+      x: marginLeft + pad,
+      maxWidth: contentWidth - pad * 2,
       align: 'center',
       spaceAfterMm: 7,
     });
   }
 
   composer.y += 2;
-  composer.drawHorizontalRule([185, 185, 185], 28, true);
+  composer.drawHorizontalRule([185, 185, 185], Math.min(28, contentWidth * 0.25), true);
   composer.y += 9;
 
   composer.drawPlainWrapped(`${t('export.writtenBy')} ${authorByline}`.toUpperCase(), {
     font: 'helvetica',
     style: 'normal',
-    sizePt: 10.5,
+    sizePt: 10,
     lineHeight: 1.4,
     color: [68, 68, 68],
     align: 'center',
@@ -965,23 +961,24 @@ function renderDraftTitleInfoPage(
   });
 
   if (project.description && project.description.trim().length > 0) {
+    const descPad = Math.min(14, contentWidth * 0.1);
     composer.drawPlainWrapped(project.description.trim(), {
       font: 'times',
       style: 'normal',
       sizePt: 10.5,
       lineHeight: 1.65,
       color: [82, 82, 82],
-      x: MARGIN_LEFT + 14,
-      maxWidth: CONTENT_WIDTH - 28,
+      x: marginLeft + descPad,
+      maxWidth: contentWidth - descPad * 2,
       align: 'center',
     });
   }
 
-  // Footer story details anchored near bottom of Page 2
-  const footerY = PAGE_HEIGHT - MARGIN_BOTTOM - 22;
+  const footerY = pageHeight - marginBottom - 20;
+  const lineInset = Math.min(20, contentWidth * 0.12);
   doc.setDrawColor(215, 215, 215);
   doc.setLineWidth(0.25);
-  doc.line(MARGIN_LEFT + 20, footerY, PAGE_WIDTH - MARGIN_RIGHT - 20, footerY);
+  doc.line(marginLeft + lineInset, footerY, pageWidth - marginRight - lineInset, footerY);
 
   const infoParts = [
     `${t('common.status')}: ${translateStatus(language, project.status)}`,
@@ -991,16 +988,16 @@ function renderDraftTitleInfoPage(
   ];
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8);
   doc.setTextColor(120, 120, 120);
-  doc.text(normalizePdfText(infoParts.join('  |  ')), PAGE_WIDTH / 2, footerY + 7, {
+  doc.text(normalizePdfText(infoParts.join('  |  ')), pageWidth / 2, footerY + 6.5, {
     align: 'center',
-    maxWidth: CONTENT_WIDTH,
+    maxWidth: contentWidth,
   });
 
-  doc.setFontSize(8);
+  doc.setFontSize(7.8);
   doc.setTextColor(150, 150, 150);
-  doc.text(normalizePdfText(t('export.footerCredit')), PAGE_WIDTH / 2, footerY + 13.5, {
+  doc.text(normalizePdfText(t('export.footerCredit')), pageWidth / 2, footerY + 13, {
     align: 'center',
   });
 }
@@ -1017,18 +1014,23 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
     t,
   } = options;
 
+  const customization: ExportCustomization = {
+    ...DEFAULT_EXPORT_CUSTOMIZATION,
+    ...(options.customization || {}),
+  };
+
   const isDraftOnly = mode === 'draft-only';
   const dateLocale = language === 'id' ? 'id-ID' : 'en-US';
   const sortedChapters = [...(project.chapters || [])].sort(
     (a, b) => a.chapterNumber - b.chapterNumber
   );
 
-  const composer = new PdfComposer(includeCoverPage);
-  let hasFullBleedImageCover = false;
+  const composer = new PdfComposer(includeCoverPage, customization);
+  let hasUploadedCoverImage = false;
 
-  // Page 1: Dedicated Cover Page (Full-bleed image cover when uploaded)
+  // Page 1: Dedicated Cover Page
   if (includeCoverPage) {
-    hasFullBleedImageCover = await renderCoverPage(composer, project, authorByline);
+    hasUploadedCoverImage = await renderCoverPage(composer, project, authorByline);
     composer.newPage();
   }
 
@@ -1036,8 +1038,7 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
     // =========================================================================
     // MODE A: DRAFT-ONLY MANUSCRIPT (CLEAN BOOK READING LAYOUT)
     // =========================================================================
-    if (includeCoverPage && hasFullBleedImageCover) {
-      // Page 2: Dedicated Title, Slogan & Story Information Page
+    if (includeCoverPage && hasUploadedCoverImage) {
       renderDraftTitleInfoPage(
         composer,
         project,
@@ -1089,7 +1090,14 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
     } else {
       sortedChapters.forEach((ch, idx) => {
         if (idx > 0) {
-          composer.newPage();
+          if (customization.chapterStartsNewPage) {
+            composer.newPage();
+          } else {
+            composer.y += 10;
+            composer.ensureSpace(34);
+            composer.drawHorizontalRule([220, 220, 220], Math.min(32, composer.contentWidth * 0.3), true);
+            composer.y += 8;
+          }
         } else {
           composer.ensureSpace(28);
         }
@@ -1189,7 +1197,7 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
       const components = project.components || [];
       if (components.length > 0) {
         const colGap = 4;
-        const colW = (CONTENT_WIDTH - colGap) / 2;
+        const colW = (composer.contentWidth - colGap) / 2;
         const cardH = 13.5;
 
         for (let i = 0; i < components.length; i += 2) {
@@ -1199,7 +1207,7 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
           for (let col = 0; col < 2; col++) {
             const comp = components[i + col];
             if (!comp) continue;
-            const cardX = MARGIN_LEFT + col * (colW + colGap);
+            const cardX = composer.marginLeft + col * (colW + colGap);
 
             composer.doc.setFillColor(248, 248, 248);
             composer.doc.setDrawColor(225, 225, 225);
@@ -1274,8 +1282,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
             sizePt: 9.2,
             lineHeight: 1.48,
             color: [64, 64, 64],
-            x: MARGIN_LEFT + 3,
-            maxWidth: CONTENT_WIDTH - 3,
+            x: composer.marginLeft + 3,
+            maxWidth: composer.contentWidth - 3,
             spaceAfterMm: 1.5,
           });
         }
@@ -1286,8 +1294,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
             sizePt: 8.8,
             lineHeight: 1.42,
             color: [95, 95, 95],
-            x: MARGIN_LEFT + 3,
-            maxWidth: CONTENT_WIDTH - 3,
+            x: composer.marginLeft + 3,
+            maxWidth: composer.contentWidth - 3,
             spaceAfterMm: 1,
           });
         }
@@ -1298,14 +1306,21 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
 
     // 2. Chapters & Manuscript Draft
     if (sections.chapters) {
-      if (composer.y > MARGIN_TOP + 20) {
+      if (composer.y > composer.marginTop + 20) {
         composer.newPage();
       }
       composer.drawSectionTitle(`${t('export.chaptersTitle')} (${sortedChapters.length})`);
 
       sortedChapters.forEach((ch, idx) => {
         if (idx > 0) {
-          composer.newPage();
+          if (customization.chapterStartsNewPage) {
+            composer.newPage();
+          } else {
+            composer.y += 8;
+            composer.ensureSpace(34);
+            composer.drawHorizontalRule([220, 220, 220]);
+            composer.y += 6;
+          }
         } else {
           composer.ensureSpace(32);
         }
@@ -1313,7 +1328,6 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
         const chPct = calculateExactPercentage(ch.wordCount, ch.targetWordCount);
         const draftSrc = getChapterDraftSource(ch);
 
-        // Chapter Metadata Card Header
         const boxStartY = composer.y;
         composer.y += 3.5;
 
@@ -1323,8 +1337,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
           sizePt: 13.5,
           lineHeight: 1.25,
           color: [23, 23, 23],
-          x: MARGIN_LEFT + 4,
-          maxWidth: CONTENT_WIDTH - 8,
+          x: composer.marginLeft + 4,
+          maxWidth: composer.contentWidth - 8,
           spaceAfterMm: 1.2,
         });
 
@@ -1334,8 +1348,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
             font: 'helvetica',
             sizePt: 8.5,
             color: [110, 110, 110],
-            x: MARGIN_LEFT + 4,
-            maxWidth: CONTENT_WIDTH - 8,
+            x: composer.marginLeft + 4,
+            maxWidth: composer.contentWidth - 8,
             spaceAfterMm: 2,
           }
         );
@@ -1346,8 +1360,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
             sizePt: 9.2,
             lineHeight: 1.45,
             color: [52, 52, 52],
-            x: MARGIN_LEFT + 4,
-            maxWidth: CONTENT_WIDTH - 8,
+            x: composer.marginLeft + 4,
+            maxWidth: composer.contentWidth - 8,
             spaceAfterMm: 1.8,
           });
         }
@@ -1359,8 +1373,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
             sizePt: 8.8,
             lineHeight: 1.45,
             color: [90, 90, 90],
-            x: MARGIN_LEFT + 4,
-            maxWidth: CONTENT_WIDTH - 8,
+            x: composer.marginLeft + 4,
+            maxWidth: composer.contentWidth - 8,
             spaceAfterMm: 1.8,
           });
         }
@@ -1371,8 +1385,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
             style: 'bold',
             sizePt: 8.5,
             color: [90, 90, 90],
-            x: MARGIN_LEFT + 4,
-            maxWidth: CONTENT_WIDTH - 8,
+            x: composer.marginLeft + 4,
+            maxWidth: composer.contentWidth - 8,
             spaceAfterMm: 0.8,
           });
           ch.scenes.forEach((sc, sIdx) => {
@@ -1384,8 +1398,8 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
               sizePt: 8.5,
               lineHeight: 1.4,
               color: [82, 82, 82],
-              x: MARGIN_LEFT + 7,
-              maxWidth: CONTENT_WIDTH - 11,
+              x: composer.marginLeft + 7,
+              maxWidth: composer.contentWidth - 11,
               spaceAfterMm: 0.8,
             });
           });
@@ -1393,16 +1407,14 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
 
         composer.y += 2;
         const boxEndY = composer.y;
-        // Draw subtle vertical accent bar alongside chapter metadata block (safe even if metadata flowed across a page)
         if (boxEndY > boxStartY) {
           composer.doc.setDrawColor(200, 200, 200);
           composer.doc.setLineWidth(0.6);
-          composer.doc.line(MARGIN_LEFT, boxStartY, MARGIN_LEFT, boxEndY);
+          composer.doc.line(composer.marginLeft, boxStartY, composer.marginLeft, boxEndY);
         }
 
         composer.y += 5;
 
-        // Chapter Draft Prose
         if (draftSrc.plain) {
           composer.renderChapterProse(draftSrc.html, draftSrc.plain, ch.formatting);
         } else {
@@ -1426,20 +1438,27 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
       for (const c of project.characters || []) {
         composer.ensureSpace(26);
         const startY = composer.y;
-        let textX = MARGIN_LEFT;
-        let textMaxW = CONTENT_WIDTH;
+        let textX = composer.marginLeft;
+        let textMaxW = composer.contentWidth;
         let avatarBottomY = startY;
 
         if (includeImages && c.avatarUrl) {
-          const portrait = await loadImageForPdf(c.avatarUrl, 1);
+          const portrait = await loadImageForExport(c.avatarUrl, 1, 600);
           if (portrait) {
             const sizeMm = 18;
-            composer.doc.addImage(portrait.dataUrl, portrait.format, MARGIN_LEFT, startY, sizeMm, sizeMm);
+            composer.doc.addImage(
+              portrait.dataUrl,
+              portrait.format,
+              composer.marginLeft,
+              startY,
+              sizeMm,
+              sizeMm
+            );
             composer.doc.setDrawColor(215, 215, 215);
             composer.doc.setLineWidth(0.25);
-            composer.doc.rect(MARGIN_LEFT, startY, sizeMm, sizeMm);
-            textX = MARGIN_LEFT + sizeMm + 4.5;
-            textMaxW = CONTENT_WIDTH - sizeMm - 4.5;
+            composer.doc.rect(composer.marginLeft, startY, sizeMm, sizeMm);
+            textX = composer.marginLeft + sizeMm + 4.5;
+            textMaxW = composer.contentWidth - sizeMm - 4.5;
             avatarBottomY = startY + sizeMm;
           }
         }
@@ -1589,13 +1608,15 @@ export async function exportProjectToPdf(options: ExportProjectPdfOptions): Prom
     });
   }
 
-  const skipPagesCount =
-    includeCoverPage && isDraftOnly && hasFullBleedImageCover
-      ? 2
-      : includeCoverPage
-      ? 1
-      : 0;
-  composer.addPageNumbers(skipPagesCount);
+  if (customization.showPageNumbers) {
+    const skipPagesCount =
+      includeCoverPage && isDraftOnly && hasUploadedCoverImage
+        ? 2
+        : includeCoverPage
+          ? 1
+          : 0;
+    composer.addPageNumbers(skipPagesCount);
+  }
 
   const safeSlug =
     project.title

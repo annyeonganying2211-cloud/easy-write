@@ -1,6 +1,17 @@
 import React from 'react';
 import { useApp } from '../../context/AppContext';
-import { Search, Plus, Sparkles, Menu, ArrowLeft, Printer, Globe, Sun, Moon } from 'lucide-react';
+import {
+  Search,
+  Plus,
+  Sparkles,
+  Menu,
+  ArrowLeft,
+  Printer,
+  Globe,
+  Sun,
+  Moon,
+  ShieldAlert,
+} from 'lucide-react';
 
 interface HeaderProps {
   onToggleMobileMenu: () => void;
@@ -22,6 +33,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
     language,
     setLanguage,
     t,
+    securitySession,
   } = useApp();
 
   const handleOpenExport = () => {
@@ -159,6 +171,22 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
         >
           <Printer className="w-4 h-4" />
         </button>
+
+        {/* Elevated Login Risk Shortcut */}
+        {securitySession && securitySession.risk.riskLevel !== 'low' && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveProjectId(null);
+              setActivePage('settings');
+            }}
+            className="p-2 text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg transition-colors"
+            title={t('security.alertTitle')}
+            aria-label={t('security.alertTitle')}
+          >
+            <ShieldAlert className="w-4 h-4" />
+          </button>
+        )}
 
         {/* Automatic Input Button */}
         <button

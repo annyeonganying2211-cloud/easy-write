@@ -7,7 +7,6 @@ import { ConfirmModal } from '../../common/ConfirmModal';
 import { NumericInput } from '../../common/NumericInput';
 import { RichDraftEditor } from './RichDraftEditor';
 import { ChapterVersionHistoryModal } from './ChapterVersionHistoryModal';
-import { fetchChapterSnapshotsFromFirestore } from '../../../utils/firestoreRepository';
 import {
   countWords,
   calculateExactPercentage,
@@ -50,6 +49,7 @@ export const WritingTab: React.FC = () => {
     addChapter,
     updateChapter,
     deleteChapter,
+    getChapterSnapshots,
     createChapterSnapshot,
     setIsAutoInputOpen,
     setActiveProjectTab,
@@ -92,6 +92,8 @@ export const WritingTab: React.FC = () => {
   updateChapterRef.current = updateChapter;
   const createChapterSnapshotRef = useRef(createChapterSnapshot);
   createChapterSnapshotRef.current = createChapterSnapshot;
+  const getChapterSnapshotsRef = useRef(getChapterSnapshots);
+  getChapterSnapshotsRef.current = getChapterSnapshots;
   const firebaseUserRef = useRef(firebaseUser);
   firebaseUserRef.current = firebaseUser;
   const sessionSnapshotTrackerRef = useRef<
@@ -261,11 +263,7 @@ export const WritingTab: React.FC = () => {
               previousSavedContent !== latestContent
             ) {
               try {
-                const recent = await fetchChapterSnapshotsFromFirestore(
-                  uid,
-                  projectId,
-                  chapterId
-                );
+                const recent = getChapterSnapshotsRef.current(projectId, chapterId);
                 const latestExisting = recent[0];
                 if (!latestExisting || latestExisting.content !== previousSavedContent) {
                   await createChapterSnapshotRef.current(projectId, chapterId, {
@@ -297,9 +295,9 @@ export const WritingTab: React.FC = () => {
           const shouldTakeSessionSnapshot =
             latestContent.trim().length > 0 &&
             latestContent !== tracker.lastAutoContent &&
-            ((!savedPreviousBaseline && tracker.lastAutoAt === 0 && autoWords >= 5) ||
-              elapsedMs >= 5 * 60 * 1000 ||
-              wordsChanged >= 50);
+            ((!savedPreviousBaseline && tracker.lastAutoAt === 0 && autoWords >= 20) ||
+              elapsedMs >= 10 * 60 * 1000 ||
+              wordsChanged >= 150);
 
           if (shouldTakeSessionSnapshot) {
             tracker.lastAutoAt = now;
@@ -342,7 +340,7 @@ export const WritingTab: React.FC = () => {
 
       draftTimersRef.current[chapterId] = setTimeout(() => {
         flushChapterDraft(chapterId);
-      }, 650);
+      }, 2500);
     },
     [flushChapterDraft]
   );

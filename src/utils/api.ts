@@ -1,11 +1,45 @@
-import { Project, Activity, UserSettings, AutoInputParseResult } from '../types';
+import {
+  Project,
+  Activity,
+  UserSettings,
+  ChapterSnapshot,
+  AutoInputParseResult,
+  SecuritySessionInfo,
+  SecurityOverviewData,
+  DatabaseProviderInfo,
+} from '../types';
 import { initialProjects, initialActivities, defaultUserSettings } from './seedData';
+import { auth } from '../firebase';
 
 const LOCAL_STORAGE_KEY_PROJECTS = 'easywrite_projects_v1';
 const LOCAL_STORAGE_KEY_ACTIVITIES = 'easywrite_activities_v1';
 const LOCAL_STORAGE_KEY_SETTINGS = 'easywrite_settings_v1';
+const LOCAL_FALLBACK_PROJECTS_PREFIX = 'easywrite_local_fallback_projects_v1_';
 
-// Local storage helpers as offline/instant fallbacks
+// Server-tracked session ID held strictly in JS memory — NEVER persisted in localStorage/sessionStorage
+let activeSecuritySessionId: string | null = null;
+let sessionRevokedHandler: (() => void) | null = null;
+
+export function generateStableId(prefix = 'id'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function getActiveSecuritySessionId(): string | null {
+  return activeSecuritySessionId;
+}
+
+export function setActiveSecuritySessionId(sessionId: string | null): void {
+  activeSecuritySessionId = sessionId;
+}
+
+export function setOnSessionRevokedHandler(handler: (() => void) | null): void {
+  sessionRevokedHandler = handler;
+}
+
+// Local preferences fallback (non-sensitive UI settings only)
 export function getLocalProjects(): Project[] {
   try {
     const raw = localStorage.getItem(LOCAL_STORAGE_KEY_PROJECTS);
@@ -13,7 +47,7 @@ export function getLocalProjects(): Project[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed;
     }
-  } catch (e) {
+  } catch {
     // ignore
   }
   return initialProjects;
@@ -22,7 +56,7 @@ export function getLocalProjects(): Project[] {
 export function saveLocalProjects(projects: Project[]) {
   try {
     localStorage.setItem(LOCAL_STORAGE_KEY_PROJECTS, JSON.stringify(projects));
-  } catch (e) {
+  } catch {
     // ignore
   }
 }
@@ -34,7 +68,7 @@ export function getLocalActivities(): Activity[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed;
     }
-  } catch (e) {
+  } catch {
     // ignore
   }
   return initialActivities;
@@ -43,7 +77,7 @@ export function getLocalActivities(): Activity[] {
 export function saveLocalActivities(activities: Activity[]) {
   try {
     localStorage.setItem(LOCAL_STORAGE_KEY_ACTIVITIES, JSON.stringify(activities));
-  } catch (e) {
+  } catch {
     // ignore
   }
 }
@@ -72,7 +106,7 @@ export function getLocalSettings(): UserSettings {
         };
       }
     }
-  } catch (e) {
+  } catch {
     // ignore
   }
   return defaultUserSettings;
@@ -81,205 +115,352 @@ export function getLocalSettings(): UserSettings {
 export function saveLocalSettings(settings: UserSettings) {
   try {
     localStorage.setItem(LOCAL_STORAGE_KEY_SETTINGS, JSON.stringify(settings));
-  } catch (e) {
+  } catch {
     // ignore
   }
 }
 
-// REST API calls with local cache fallback
-export async function fetchProjects(): Promise<Project[]> {
+export function getUserLocalFallbackProjects(uid: string): Record<string, Project> {
+  if (!uid) return {};
   try {
-    const res = await fetch('/api/projects');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && Array.isArray(data.data)) {
-        saveLocalProjects(data.data);
-        return data.data;
+    const raw = localStorage.getItem(`${LOCAL_FALLBACK_PROJECTS_PREFIX}${uid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, Project>;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export function clearUserLocalFallbackProjects(uid?: string): void {
+  try {
+    if (uid) {
+      localStorage.removeItem(`${LOCAL_FALLBACK_PROJECTS_PREFIX}${uid}`);
+      return;
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(LOCAL_FALLBACK_PROJECTS_PREFIX)) {
+        keysToRemove.push(key);
       }
     }
-  } catch (err) {
-    console.warn('API fetchProjects failed, falling back to local cache', err);
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore
   }
-  return getLocalProjects();
 }
 
-export async function createProjectApi(project: Project): Promise<Project> {
+async function getAuthenticatedHeaders(
+  extra?: Record<string, string>,
+  forceRefreshToken = false
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...(extra || {}) };
   try {
-    const res = await fetch('/api/projects', {
+    const token = await auth.currentUser?.getIdToken(forceRefreshToken);
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Server will enforce auth cleanly
+  }
+  if (activeSecuritySessionId) {
+    headers['X-Session-Id'] = activeSecuritySessionId;
+  }
+  return headers;
+}
+
+async function authFetch(
+  url: string,
+  init: RequestInit = {},
+  extraHeaders?: Record<string, string>
+): Promise<Response> {
+  const headers = await getAuthenticatedHeaders(extraHeaders, false);
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      ...headers,
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+
+  if (response.status === 401) {
+    const cloned = response.clone();
+    const body = await cloned.json().catch(() => ({}));
+    if (body?.code === 'session_revoked' && sessionRevokedHandler) {
+      activeSecuritySessionId = null;
+      sessionRevokedHandler();
+    }
+  }
+
+  return response;
+}
+
+// ============================================================================
+// Security Session & Risk Management APIs (Cloudflare D1)
+// ============================================================================
+
+export async function establishSecuritySessionApi(): Promise<SecuritySessionInfo | null> {
+  const res = await authFetch(
+    '/api/auth/session',
+    {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(project),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return data.data;
-    }
-  } catch (err) {
-    console.warn('API createProject failed, saving locally', err);
-  }
-  const current = getLocalProjects();
-  current.unshift(project);
-  saveLocalProjects(current);
-  return project;
-}
-
-export async function updateProjectApi(project: Project, clientId?: string): Promise<Project> {
-  try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (clientId) headers['x-client-id'] = clientId;
-
-    const res = await fetch(`/api/projects/${project.id}`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify(project),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return data.data;
-    }
-  } catch (err) {
-    console.warn('API updateProject failed, updating locally', err);
-  }
-  const current = getLocalProjects();
-  const idx = current.findIndex(p => p.id === project.id);
-  if (idx !== -1) {
-    current[idx] = project;
-  } else {
-    current.push(project);
-  }
-  saveLocalProjects(current);
-  return project;
-}
-
-export async function deleteProjectApi(projectId: string): Promise<void> {
-  try {
-    await fetch(`/api/projects/${projectId}`, { method: 'DELETE' });
-  } catch (err) {
-    console.warn('API deleteProject failed', err);
-  }
-  const current = getLocalProjects().filter(p => p.id !== projectId);
-  saveLocalProjects(current);
-}
-
-export async function duplicateProjectApi(projectId: string): Promise<Project | null> {
-  try {
-    const res = await fetch(`/api/projects/${projectId}/duplicate`, { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      return data.data;
-    }
-  } catch (err) {
-    console.warn('API duplicateProject failed', err);
+      body: JSON.stringify({
+        existingSessionId: activeSecuritySessionId,
+      }),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  if (!res.ok) return null;
+  const json = await res.json().catch(() => ({}));
+  if (json?.success && json?.data?.sessionId) {
+    activeSecuritySessionId = json.data.sessionId;
+    return json.data as SecuritySessionInfo;
   }
   return null;
 }
 
-export async function fetchActivities(): Promise<Activity[]> {
+export async function logoutSecuritySessionApi(reason?: 'manual' | 'idle_timeout'): Promise<void> {
+  const sid = activeSecuritySessionId;
   try {
-    const res = await fetch('/api/activities');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && Array.isArray(data.data)) {
-        saveLocalActivities(data.data);
-        return data.data;
-      }
-    }
-  } catch (err) {
-    console.warn('API fetchActivities failed', err);
+    await authFetch(
+      '/api/auth/logout',
+      {
+        method: 'POST',
+        body: JSON.stringify({ sessionId: sid, reason: reason || 'manual' }),
+      },
+      { 'Content-Type': 'application/json' }
+    );
+  } catch {
+    // Best-effort server revocation
+  } finally {
+    activeSecuritySessionId = null;
   }
-  return getLocalActivities();
 }
 
-export async function recordActivityApi(activity: Activity): Promise<Activity> {
-  try {
-    const res = await fetch('/api/activities', {
+export async function fetchSecurityOverviewApi(): Promise<SecurityOverviewData | null> {
+  const res = await authFetch('/api/security/overview');
+  if (!res.ok) return null;
+  const json = await res.json().catch(() => ({}));
+  return json?.success ? (json.data as SecurityOverviewData) : null;
+}
+
+export async function revokeSessionApi(sessionId: string): Promise<boolean> {
+  const res = await authFetch(`/api/security/sessions/${encodeURIComponent(sessionId)}/revoke`, {
+    method: 'POST',
+  });
+  return res.ok;
+}
+
+export async function revokeOtherSessionsApi(): Promise<number> {
+  const res = await authFetch(
+    '/api/security/sessions/revoke-others',
+    {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentSessionId: activeSecuritySessionId }),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  if (!res.ok) return 0;
+  const json = await res.json().catch(() => ({}));
+  return Number(json?.revokedCount || 0);
+}
+
+export async function recordSecurityAuditApi(
+  eventType:
+    | 'backup_json_exported'
+    | 'backup_json_restored'
+    | 'idle_timeout_logout',
+  details?: Record<string, unknown>
+): Promise<void> {
+  try {
+    await authFetch(
+      '/api/security/audit',
+      {
+        method: 'POST',
+        body: JSON.stringify({ eventType, details: details || {} }),
+      },
+      { 'Content-Type': 'application/json' }
+    );
+  } catch {
+    // Non-blocking audit call
+  }
+}
+
+// ============================================================================
+// Cloudflare D1 Workspace & Entity CRUD APIs
+// ============================================================================
+
+export interface D1WorkspaceResponse {
+  projects: Project[];
+  activities: Activity[];
+  snapshots: ChapterSnapshot[];
+  settings: UserSettings;
+  database: DatabaseProviderInfo;
+}
+
+export async function fetchWorkspaceD1Api(): Promise<D1WorkspaceResponse> {
+  const res = await authFetch('/api/workspace');
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Failed to load workspace from Cloudflare D1.');
+  }
+  return json.data as D1WorkspaceResponse;
+}
+
+export async function createProjectD1Api(project: Project): Promise<Project> {
+  const res = await authFetch(
+    '/api/projects',
+    {
+      method: 'POST',
+      body: JSON.stringify(project),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Failed to save project.');
+  }
+  return json.data as Project;
+}
+
+export async function updateProjectD1Api(project: Project): Promise<Project> {
+  const res = await authFetch(
+    `/api/projects/${encodeURIComponent(project.id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(project),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Failed to update project.');
+  }
+  return json.data as Project;
+}
+
+export async function deleteProjectD1Api(projectId: string): Promise<void> {
+  const res = await authFetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const json = await res.json().catch(() => ({}));
+    throw new Error(json?.error || 'Failed to delete project.');
+  }
+}
+
+export async function createActivityD1Api(activity: Activity): Promise<Activity> {
+  const res = await authFetch(
+    '/api/activities',
+    {
+      method: 'POST',
       body: JSON.stringify(activity),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return data.data;
-    }
-  } catch (err) {
-    console.warn('API recordActivity failed', err);
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Failed to record activity.');
   }
-  const current = getLocalActivities();
-  current.unshift(activity);
-  saveLocalActivities(current);
-  return activity;
+  return json.data as Activity;
 }
 
-export async function undoActivityApi(activityId: string): Promise<{ success: boolean; currentProject?: Project }> {
-  try {
-    const res = await fetch(`/api/activities/undo/${activityId}`, { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      return { success: true, currentProject: data.data?.currentProject };
-    }
-  } catch (err) {
-    console.warn('API undoActivity failed', err);
-  }
-  return { success: false };
+export async function deleteActivityD1Api(activityId: string): Promise<void> {
+  await authFetch(`/api/activities/${encodeURIComponent(activityId)}`, {
+    method: 'DELETE',
+  });
 }
 
-export async function parseAutoInputApi(input: string, activeProjectId?: string | null): Promise<AutoInputParseResult> {
-  try {
-    const res = await fetch('/api/auto-input/parse', {
+export async function createSnapshotD1Api(snapshot: ChapterSnapshot): Promise<ChapterSnapshot> {
+  const res = await authFetch(
+    '/api/snapshots',
+    {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ input, activeProjectId }),
-    });
+      body: JSON.stringify(snapshot),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Failed to save chapter snapshot.');
+  }
+  return json.data as ChapterSnapshot;
+}
+
+export async function deleteSnapshotD1Api(snapshotId: string): Promise<void> {
+  await authFetch(`/api/snapshots/${encodeURIComponent(snapshotId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function updateSettingsD1Api(
+  settings: Partial<UserSettings>
+): Promise<UserSettings> {
+  const res = await authFetch(
+    '/api/settings',
+    {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || 'Failed to update preferences.');
+  }
+  return json.data as UserSettings;
+}
+
+export async function importWorkspaceD1Api(payload: {
+  projects: Project[];
+  activities?: Activity[];
+  snapshots?: ChapterSnapshot[];
+  settings?: Partial<UserSettings>;
+  source: 'json_file';
+}): Promise<boolean> {
+  const res = await authFetch(
+    '/api/workspace/import',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    { 'Content-Type': 'application/json' }
+  );
+  return res.ok;
+}
+
+export async function parseAutoInputApi(
+  input: string,
+  activeProjectId?: string | null
+): Promise<AutoInputParseResult> {
+  try {
+    const res = await authFetch(
+      '/api/auto-input/parse',
+      {
+        method: 'POST',
+        body: JSON.stringify({ input, activeProjectId }),
+      },
+      { 'Content-Type': 'application/json' }
+    );
     if (res.ok) {
       const data = await res.json();
-      return data.data;
+      if (data?.success && data?.data) return data.data;
     }
   } catch (err) {
     console.warn('API parseAutoInput failed, using client parser', err);
   }
-  // Client-side fallback import
   const { parseAutomaticInput } = await import('./nlpParser');
   return parseAutomaticInput(input, getLocalProjects(), activeProjectId);
 }
 
-export async function exportBackupJson(): Promise<string> {
-  const data = {
-    app: 'easywrite',
-    version: '1.0.0',
-    exportedAt: new Date().toISOString(),
-    data: {
-      projects: getLocalProjects(),
-      activities: getLocalActivities(),
-      settings: getLocalSettings(),
-    },
-  };
-  return JSON.stringify(data, null, 2);
-}
+// ============================================================================
+// Image Upload & Storage APIs (ImageKit.io + D1 Ownership)
+// ============================================================================
 
-export async function importBackupJson(jsonString: string): Promise<boolean> {
-  try {
-    const parsed = JSON.parse(jsonString);
-    if (!parsed.data || !Array.isArray(parsed.data.projects)) {
-      throw new Error('Invalid format');
-    }
-    const res = await fetch('/api/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(parsed),
-    });
-    if (res.ok) {
-      saveLocalProjects(parsed.data.projects);
-      if (parsed.data.activities) saveLocalActivities(parsed.data.activities);
-      if (parsed.data.settings) saveLocalSettings(parsed.data.settings);
-      return true;
-    }
-  } catch (err) {
-    console.error('Import failed', err);
-  }
-  return false;
-}
-
-// Image Upload & Storage APIs
 export interface UploadImageParams {
   filename: string;
   mimeType: string;
@@ -297,109 +478,88 @@ export interface UploadImageResult {
   sizeBytes: number;
   uploadedAt: string;
   altText?: string;
+  storageProvider?: 'imagekit' | 'local';
 }
 
-// Simple IndexedDB image store for client persistence
 const IDB_NAME = 'easywrite_images_cache';
-const IDB_STORE = 'images';
 
-function getIndexedDB(): Promise<IDBDatabase | null> {
-  if (typeof window === 'undefined' || !window.indexedDB) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const request = window.indexedDB.open(IDB_NAME, 1);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(IDB_STORE)) {
-          db.createObjectStore(IDB_STORE, { keyPath: 'id' });
-        }
-      };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
-    } catch (e) {
-      resolve(null);
-    }
-  });
-}
-
-export async function storeImageInLocalDb(record: { id: string; url: string; dataBase64: string; mimeType: string }) {
+export function clearLocalWorkspaceCache(): void {
   try {
-    const db = await getIndexedDB();
-    if (!db) return;
-    const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put(record);
-  } catch (e) {
-    // ignore
+    localStorage.removeItem(LOCAL_STORAGE_KEY_PROJECTS);
+    localStorage.removeItem(LOCAL_STORAGE_KEY_ACTIVITIES);
+    localStorage.removeItem(LOCAL_STORAGE_KEY_SETTINGS);
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (
+        key &&
+        (key.startsWith('easywrite_remove_example_') ||
+          key.startsWith('easywrite_projects_') ||
+          key.startsWith('easywrite_activities_') ||
+          key.startsWith('easywrite_drive_workspace_') ||
+          key.startsWith(LOCAL_FALLBACK_PROJECTS_PREFIX))
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore storage errors
+  }
+
+  try {
+    if (typeof window !== 'undefined' && window.indexedDB) {
+      window.indexedDB.deleteDatabase(IDB_NAME);
+    }
+  } catch {
+    // ignore IndexedDB cleanup errors
   }
 }
 
-export async function getImageFromLocalDb(id: string): Promise<string | null> {
+export async function resetServerWorkspaceApi(): Promise<boolean> {
   try {
-    const db = await getIndexedDB();
-    if (!db) return null;
-    return new Promise((resolve) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const req = tx.objectStore(IDB_STORE).get(id);
-      req.onsuccess = () => resolve(req.result ? req.result.dataBase64 : null);
-      req.onerror = () => resolve(null);
-    });
-  } catch (e) {
-    return null;
+    const res = await authFetch(
+      '/api/workspace/reset',
+      { method: 'POST' },
+      { 'Content-Type': 'application/json' }
+    );
+    return res.ok;
+  } catch (err) {
+    console.warn('API resetServerWorkspace failed', err);
+    return false;
   }
 }
 
 export async function uploadImageApi(params: UploadImageParams): Promise<UploadImageResult> {
-  try {
-    const res = await fetch('/api/images/upload', {
+  const res = await authFetch(
+    '/api/images/upload',
+    {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.image) {
-        // Also save to indexedDB for instant local offline access
-        await storeImageInLocalDb({
-          id: data.image.id,
-          url: data.image.url,
-          dataBase64: params.dataBase64,
-          mimeType: params.mimeType,
-        });
-        return data.image;
-      }
-    } else {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || 'Failed to upload image.');
-    }
-  } catch (err: any) {
-    // If server upload failed, generate local offline ID and persist in IndexedDB
-    const fallbackId = `img-local-${Date.now()}`;
-    await storeImageInLocalDb({
-      id: fallbackId,
-      url: params.dataBase64,
-      dataBase64: params.dataBase64,
-      mimeType: params.mimeType,
-    });
-    return {
-      id: fallbackId,
-      url: params.dataBase64,
-      filename: params.filename,
-      mimeType: params.mimeType,
-      sizeBytes: Math.round(params.dataBase64.length * 0.75),
-      uploadedAt: new Date().toISOString(),
-      altText: params.altText,
-    };
+    },
+    { 'Content-Type': 'application/json' }
+  );
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to upload image to ImageKit.');
   }
-  throw new Error('Could not upload image.');
+
+  if (data.success && data.image && data.image.storageProvider === 'imagekit') {
+    return data.image;
+  }
+
+  throw new Error('Image was not stored in ImageKit.io. Please check your ImageKit configuration.');
 }
 
 export async function deleteImageApi(imageId: string): Promise<boolean> {
   try {
-    const res = await fetch(`/api/images/${imageId}`, { method: 'DELETE' });
+    const res = await authFetch(`/api/images/${encodeURIComponent(imageId)}`, {
+      method: 'DELETE',
+    });
     return res.ok;
   } catch (err) {
     console.warn('API deleteImage failed', err);
     return false;
   }
 }
-

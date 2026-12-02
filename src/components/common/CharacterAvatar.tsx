@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { User, Shield, Sparkles, Feather } from 'lucide-react';
 import { CharacterRole } from '../../types';
+import { getOptimizedImageKitUrl } from '../../utils/imagekit';
 
 interface CharacterAvatarProps {
   name: string;
@@ -10,6 +11,13 @@ interface CharacterAvatarProps {
   className?: string;
   altText?: string;
 }
+
+const AVATAR_TRANSFORMS: Record<'sm' | 'md' | 'lg' | 'xl', number> = {
+  sm: 96,
+  md: 160,
+  lg: 256,
+  xl: 384,
+};
 
 export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
   name,
@@ -41,6 +49,14 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
   };
 
   const containerClass = sizeClasses[size] || sizeClasses.md;
+  const dim = AVATAR_TRANSFORMS[size] || AVATAR_TRANSFORMS.md;
+  const optimizedAvatarSrc = getOptimizedImageKitUrl(avatarUrl, {
+    width: dim,
+    height: dim,
+    cropMode: 'at_max',
+    format: 'auto',
+    quality: 85,
+  });
 
   let roleColor = 'bg-neutral-100 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300';
   if (role === 'Protagonist') {
@@ -51,11 +67,11 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
     roleColor = 'bg-indigo-100 text-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200 border-indigo-300/40';
   }
 
-  if (avatarUrl && !hasError) {
+  if (optimizedAvatarSrc && !hasError) {
     return (
       <div className={`relative overflow-hidden rounded-xl shadow-xs bg-neutral-100 dark:bg-neutral-800 shrink-0 border border-neutral-200/80 dark:border-neutral-700/80 ${containerClass} ${className}`}>
         <img
-          src={avatarUrl}
+          src={optimizedAvatarSrc}
           alt={altText || `${name} illustration`}
           referrerPolicy="no-referrer"
           onError={() => setHasError(true)}

@@ -264,6 +264,65 @@ export interface UserSettings {
   workingDates?: string[];
   bestLoginStreak?: number;
   bestWorkingStreak?: number;
+  idleTimeoutMinutes?: number; // 0 = disabled, default 30
+}
+
+export type SecurityRiskLevel = 'low' | 'medium' | 'high';
+
+export interface DatabaseProviderInfo {
+  provider: 'cloudflare-d1' | 'local-d1-sqlite';
+  configured: boolean;
+  databaseIdMasked: string | null;
+}
+
+export interface LoginRiskInfo {
+  riskLevel: SecurityRiskLevel;
+  riskScore: number;
+  reasons: string[];
+  isNewDevice: boolean;
+  isNewNetwork: boolean;
+}
+
+export interface SecuritySessionInfo {
+  sessionId: string;
+  deviceLabel: string;
+  ipMasked: string;
+  createdAt: string;
+  expiresAt: string;
+  emailVerified: boolean;
+  risk: LoginRiskInfo;
+  activeSessionCount: number;
+  database: DatabaseProviderInfo;
+}
+
+export interface ActiveSessionItem {
+  sessionId: string;
+  deviceLabel: string;
+  ipMasked: string;
+  riskLevel: SecurityRiskLevel;
+  riskReasons: string[];
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
+export interface SecurityAuditEventItem {
+  id: string;
+  eventType: string;
+  riskLevel: SecurityRiskLevel;
+  deviceLabel: string;
+  ipMasked: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SecurityOverviewData {
+  currentSessionId: string | null;
+  emailVerified: boolean;
+  database: DatabaseProviderInfo;
+  sessions: ActiveSessionItem[];
+  auditLogs: SecurityAuditEventItem[];
 }
 
 export interface CollaboratorPresence {

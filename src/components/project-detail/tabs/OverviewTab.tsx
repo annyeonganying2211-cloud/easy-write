@@ -79,7 +79,7 @@ export const OverviewTab: React.FC = () => {
   }, [activeProject?.id, activeProject?.description]);
 
   useEffect(() => {
-    if (!isPremiseDirtyRef.current || !activeProject) return;
+    if (!isPremiseDirtyRef.current || !activeProjectRef.current) return;
     if (premiseTimerRef.current) clearTimeout(premiseTimerRef.current);
     premiseTimerRef.current = setTimeout(() => {
       if (activeProjectRef.current && isPremiseDirtyRef.current) {
@@ -91,11 +91,11 @@ export const OverviewTab: React.FC = () => {
           isPremiseDirtyRef.current = true;
         });
       }
-    }, 700);
+    }, 2000);
     return () => {
       if (premiseTimerRef.current) clearTimeout(premiseTimerRef.current);
     };
-  }, [premiseDraft, activeProject]);
+  }, [premiseDraft]);
 
   useEffect(() => {
     return () => {

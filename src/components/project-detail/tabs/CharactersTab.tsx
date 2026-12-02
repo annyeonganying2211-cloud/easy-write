@@ -9,7 +9,7 @@ import {
   DEFINED_RELATIONSHIP_TYPES,
 } from './CharacterRelationshipGraph';
 import { translateRelationshipType, translateRole } from '../../../utils/i18n';
-import { generateStableId } from '../../../utils/firestoreRepository';
+import { generateStableId } from '../../../utils/api';
 import {
   Users,
   Plus,

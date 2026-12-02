@@ -162,7 +162,7 @@ export const PlotTab: React.FC = () => {
     }
     plotTimerRef.current = setTimeout(() => {
       flushPlotOutline();
-    }, 650);
+    }, 2000);
   };
 
   // Flush dirty master plot on unmount

@@ -5,7 +5,6 @@ import { calculateExactPercentage, formatPercentage } from '../../utils/complete
 import {
   extractPlainTextFromHtml,
   getFontFamilyCss,
-  getParagraphGapPx,
   normalizeChapterFormatting,
   renderSanitizedHtmlToReact,
 } from '../../utils/richText';
@@ -18,6 +17,26 @@ import {
   translateComponentName,
 } from '../../utils/i18n';
 import { exportProjectToPdf } from '../../utils/pdfExporter';
+import { exportProjectToEpub } from '../../utils/epubExporter';
+import {
+  countActiveCustomizations,
+  DEFAULT_EXPORT_CUSTOMIZATION,
+  ExportCoverFit,
+  ExportCoverSize,
+  ExportCustomization,
+  ExportFirstLineIndentOption,
+  ExportFontFamilyOption,
+  ExportFontSizeOption,
+  ExportLineHeightOption,
+  ExportMarginPreset,
+  ExportPageSize,
+  ExportParagraphSpacingOption,
+  ExportTextAlignOption,
+  getCoverSizeWidthFactor,
+  getPageMarginsMm,
+  PAGE_SIZE_MAP,
+  resolveEffectiveExportFormatting,
+} from '../../utils/exportCustomization';
 import {
   Printer,
   FileDown,
@@ -28,6 +47,11 @@ import {
   FileJson,
   Image as ImageIcon,
   Loader2,
+  SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
+  RotateCcw,
+  BookMarked,
 } from 'lucide-react';
 
 type ChapterExportMode = 'full' | 'draft-only';
@@ -47,17 +71,46 @@ function getChapterDraftSource(ch: Chapter): { html?: string; plain: string } {
   return { html: undefined, plain: '' };
 }
 
-/** Build CSS custom properties so printed output matches the chapter's writing settings. */
-function getChapterPrintStyle(ch: Chapter): React.CSSProperties {
-  const fmt = normalizeChapterFormatting(ch.formatting);
+/** Build CSS custom properties so preview & printed output match chapter + customization settings. */
+function getChapterPrintStyle(
+  ch: Chapter,
+  customization: ExportCustomization
+): React.CSSProperties {
+  const fmt = resolveEffectiveExportFormatting(ch.formatting, customization);
   return {
     '--print-font-family': getFontFamilyCss(fmt.fontFamily),
     '--print-font-size': `${fmt.fontSizePx}px`,
     '--print-line-height': String(fmt.lineHeight),
     '--print-text-align': fmt.textAlign,
-    '--print-para-gap': `${getParagraphGapPx(fmt.paragraphSpacing)}px`,
+    '--print-para-gap': `${fmt.paragraphGapPx}px`,
     '--print-indent': `${fmt.firstLineIndentPx}px`,
   } as React.CSSProperties;
+}
+
+function getPreviewCoverMaxWidthClass(coverSize: ExportCoverSize): string {
+  switch (coverSize) {
+    case 'compact':
+      return 'max-w-[200px]';
+    case 'medium':
+      return 'max-w-[280px]';
+    case 'large':
+      return 'max-w-[360px]';
+    case 'full-bleed':
+    default:
+      return 'max-w-[440px]';
+  }
+}
+
+function getPreviewContainerPaddingClass(marginPreset: ExportMarginPreset): string {
+  switch (marginPreset) {
+    case 'narrow':
+      return 'px-5 py-7 sm:px-9 sm:py-9';
+    case 'wide':
+      return 'px-10 py-12 sm:px-20 sm:py-16';
+    case 'standard':
+    default:
+      return 'px-8 py-10 sm:px-14 sm:py-14';
+  }
 }
 
 export const ExportModal: React.FC = () => {
@@ -108,13 +161,32 @@ export const ExportModal: React.FC = () => {
     projects.find((p) => p.id === selectedProjectId) || exportTargetProject || projects[0];
 
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [isGeneratingEpub, setIsGeneratingEpub] = useState(false);
+  const [isCustomizeOpen, setIsCustomizeOpen] = useState(true);
+  const [customization, setCustomization] = useState<ExportCustomization>(
+    DEFAULT_EXPORT_CUSTOMIZATION
+  );
+
+  const isBusy = isGeneratingPdf || isGeneratingEpub;
+  const activeCustomCount = countActiveCustomizations(customization);
+
+  const updateCustom = <K extends keyof ExportCustomization>(
+    key: K,
+    value: ExportCustomization[K]
+  ) => {
+    setCustomization((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const resetCustomization = () => {
+    setCustomization(DEFAULT_EXPORT_CUSTOMIZATION);
+  };
 
   const isDraftOnly = chapterExportMode === 'draft-only';
   const authorByline = settings.penName || settings.authorName || t('export.author');
   const dateLocale = language === 'id' ? 'id-ID' : 'en-US';
 
   const handleSavePdf = async () => {
-    if (!projectToExport || isGeneratingPdf) return;
+    if (!projectToExport || isBusy) return;
     setIsGeneratingPdf(true);
     try {
       await exportProjectToPdf({
@@ -125,6 +197,7 @@ export const ExportModal: React.FC = () => {
         includeCoverPage,
         includeImages,
         sections: exportSections,
+        customization,
         t,
       });
       showToast(t('export.pdfSaved'), 'success');
@@ -136,8 +209,32 @@ export const ExportModal: React.FC = () => {
     }
   };
 
+  const handleSaveEpub = async () => {
+    if (!projectToExport || isBusy) return;
+    setIsGeneratingEpub(true);
+    try {
+      await exportProjectToEpub({
+        project: projectToExport,
+        authorByline,
+        language,
+        mode: chapterExportMode,
+        includeCoverPage,
+        includeImages,
+        sections: exportSections,
+        customization,
+        t,
+      });
+      showToast(t('export.epubSaved'), 'success');
+    } catch (err) {
+      console.error('EPUB export failed:', err);
+      showToast(t('export.epubFailed'), 'warning');
+    } finally {
+      setIsGeneratingEpub(false);
+    }
+  };
+
   const handlePrint = () => {
-    if (!projectToExport) return;
+    if (!projectToExport || isBusy) return;
     try {
       window.print();
     } catch {
@@ -301,11 +398,26 @@ export const ExportModal: React.FC = () => {
     (a, b) => a.chapterNumber - b.chapterNumber
   );
 
+  const pageDims = PAGE_SIZE_MAP[customization.pageSize];
+  const pageMargins = getPageMarginsMm(customization.pageSize, customization.marginPreset);
+  const dynamicPrintCss = `@media print {
+    @page { size: ${pageDims.cssSize}; margin: ${pageMargins.top}mm ${pageMargins.right}mm ${pageMargins.bottom}mm ${pageMargins.left}mm; }
+    @page cover-page { size: ${pageDims.cssSize}; margin: 0; }
+  }`;
+
+  const proseForceClasses = [
+    customization.textAlign !== 'chapter-default' ? 'print-force-align' : '',
+    customization.firstLineIndent !== 'chapter-default' ? 'print-force-indent' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <div
       onClick={() => setIsExportOpen(false)}
       className="print-export-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs overflow-y-auto"
     >
+      <style>{dynamicPrintCss}</style>
       <div
         onClick={(e) => e.stopPropagation()}
         className="print-export-dialog w-full max-w-4xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden my-8 max-h-[92vh] flex flex-col"
@@ -331,8 +443,8 @@ export const ExportModal: React.FC = () => {
             <button
               type="button"
               onClick={handleDownloadStoryJson}
-              disabled={!projectToExport || isGeneratingPdf}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors disabled:opacity-50"
+              disabled={!projectToExport || isBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors disabled:opacity-50"
             >
               <FileJson className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
               <span>{t('export.downloadStoryJson')}</span>
@@ -340,8 +452,8 @@ export const ExportModal: React.FC = () => {
             <button
               type="button"
               onClick={handlePrint}
-              disabled={!projectToExport || isGeneratingPdf}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors disabled:opacity-50"
+              disabled={!projectToExport || isBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 text-neutral-700 dark:text-neutral-200 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors disabled:opacity-50"
               title={t('export.printFallbackHint')}
             >
               <Printer className="w-3.5 h-3.5" />
@@ -349,9 +461,22 @@ export const ExportModal: React.FC = () => {
             </button>
             <button
               type="button"
+              onClick={handleSaveEpub}
+              disabled={!projectToExport || isBusy}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 text-neutral-900 dark:text-neutral-100 bg-amber-50 dark:bg-amber-950/50 border border-amber-300/80 dark:border-amber-700/70 hover:bg-amber-100 dark:hover:bg-amber-900/60 rounded-lg transition-colors disabled:opacity-50"
+            >
+              {isGeneratingEpub ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600 dark:text-amber-400" />
+              ) : (
+                <BookMarked className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              )}
+              <span>{isGeneratingEpub ? t('export.generatingEpub') : t('export.saveEpub')}</span>
+            </button>
+            <button
+              type="button"
               onClick={handleSavePdf}
-              disabled={!projectToExport || isGeneratingPdf}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 hover:bg-neutral-800 dark:hover:bg-neutral-200 rounded-lg shadow-xs disabled:opacity-50"
+              disabled={!projectToExport || isBusy}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 hover:bg-neutral-800 dark:hover:bg-neutral-200 rounded-lg shadow-xs disabled:opacity-50"
             >
               {isGeneratingPdf ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -363,7 +488,7 @@ export const ExportModal: React.FC = () => {
             <button
               type="button"
               onClick={() => setIsExportOpen(false)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-neutral-600 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 text-neutral-600 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors"
               aria-label={t('nav.close')}
             >
               <X className="w-4 h-4" />
@@ -532,6 +657,281 @@ export const ExportModal: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {/* Row 4: Customize Layout & Typography Menu */}
+            <div className="pt-3 border-t border-neutral-200/70 dark:border-neutral-700/60 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIsCustomizeOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-2 text-xs font-semibold text-neutral-800 dark:text-neutral-100 hover:text-amber-600 dark:hover:text-amber-400 transition-colors"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>{t('export.customizeTitle')}</span>
+                  {activeCustomCount > 0 && (
+                    <span className="font-mono text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                      · {activeCustomCount}
+                    </span>
+                  )}
+                  {isCustomizeOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-neutral-400" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                  )}
+                </button>
+
+                {activeCustomCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={resetCustomization}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 transition-colors"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>{t('export.customizeReset')}</span>
+                  </button>
+                )}
+              </div>
+
+              {isCustomizeOpen && (
+                <div className="p-3.5 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200/90 dark:border-neutral-700/80 space-y-4">
+                  {/* Group 1: Page & Cover */}
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      {t('export.customizeGroupPage')}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.coverSize')}
+                        </span>
+                        <select
+                          value={customization.coverSize}
+                          disabled={!includeCoverPage}
+                          onChange={(e) =>
+                            updateCustom('coverSize', e.target.value as ExportCoverSize)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 disabled:opacity-50"
+                        >
+                          <option value="full-bleed">{t('export.coverSizeFull')}</option>
+                          <option value="large">{t('export.coverSizeLarge')}</option>
+                          <option value="medium">{t('export.coverSizeMedium')}</option>
+                          <option value="compact">{t('export.coverSizeCompact')}</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.coverFit')}
+                        </span>
+                        <select
+                          value={customization.coverFit}
+                          disabled={!includeCoverPage}
+                          onChange={(e) =>
+                            updateCustom('coverFit', e.target.value as ExportCoverFit)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 disabled:opacity-50"
+                        >
+                          <option value="cover">{t('export.coverFitCrop')}</option>
+                          <option value="contain">{t('export.coverFitContain')}</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.pageSize')}
+                        </span>
+                        <select
+                          value={customization.pageSize}
+                          onChange={(e) =>
+                            updateCustom('pageSize', e.target.value as ExportPageSize)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="a4">{t('export.pageSizeA4')}</option>
+                          <option value="letter">{t('export.pageSizeLetter')}</option>
+                          <option value="trade-6x9">{t('export.pageSizeTrade')}</option>
+                          <option value="digest-5x8">{t('export.pageSizeDigest')}</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.margins')}
+                        </span>
+                        <select
+                          value={customization.marginPreset}
+                          onChange={(e) =>
+                            updateCustom('marginPreset', e.target.value as ExportMarginPreset)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="narrow">{t('export.marginNarrow')}</option>
+                          <option value="standard">{t('export.marginStandard')}</option>
+                          <option value="wide">{t('export.marginWide')}</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Group 2: Typography & Line Size */}
+                  <div className="pt-3 border-t border-neutral-100 dark:border-neutral-800 space-y-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      {t('export.customizeGroupType')}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.fontFamily')}
+                        </span>
+                        <select
+                          value={customization.fontFamily}
+                          onChange={(e) =>
+                            updateCustom('fontFamily', e.target.value as ExportFontFamilyOption)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="chapter-default">{t('export.chapterDefault')}</option>
+                          <option value="serif">{t('editor.fontSerif')}</option>
+                          <option value="sans">{t('editor.fontSans')}</option>
+                          <option value="mono">{t('editor.fontMono')}</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.fontSize')}
+                        </span>
+                        <select
+                          value={String(customization.fontSizePt)}
+                          onChange={(e) =>
+                            updateCustom(
+                              'fontSizePt',
+                              e.target.value === 'chapter-default'
+                                ? 'chapter-default'
+                                : (Number(e.target.value) as ExportFontSizeOption)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="chapter-default">{t('export.chapterDefault')}</option>
+                          <option value="10">10 pt</option>
+                          <option value="11">11 pt</option>
+                          <option value="12">12 pt</option>
+                          <option value="13">13 pt</option>
+                          <option value="14">14 pt</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.lineSize')}
+                        </span>
+                        <select
+                          value={String(customization.lineHeight)}
+                          onChange={(e) =>
+                            updateCustom(
+                              'lineHeight',
+                              e.target.value === 'chapter-default'
+                                ? 'chapter-default'
+                                : (Number(e.target.value) as ExportLineHeightOption)
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="chapter-default">{t('export.chapterDefault')}</option>
+                          <option value="1.25">1.25×</option>
+                          <option value="1.5">1.5×</option>
+                          <option value="1.75">1.75×</option>
+                          <option value="2">2.0×</option>
+                          <option value="2.25">2.25×</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.paragraphSpacing')}
+                        </span>
+                        <select
+                          value={customization.paragraphSpacing}
+                          onChange={(e) =>
+                            updateCustom(
+                              'paragraphSpacing',
+                              e.target.value as ExportParagraphSpacingOption
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="chapter-default">{t('export.chapterDefault')}</option>
+                          <option value="compact">{t('editor.paraCompact')}</option>
+                          <option value="normal">{t('editor.paraNormal')}</option>
+                          <option value="relaxed">{t('editor.paraRelaxed')}</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.textAlign')}
+                        </span>
+                        <select
+                          value={customization.textAlign}
+                          onChange={(e) =>
+                            updateCustom('textAlign', e.target.value as ExportTextAlignOption)
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="chapter-default">{t('export.chapterDefault')}</option>
+                          <option value="left">{t('editor.alignLeft')}</option>
+                          <option value="justify">{t('editor.alignJustify')}</option>
+                        </select>
+                      </label>
+
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400 block">
+                          {t('export.firstLineIndent')}
+                        </span>
+                        <select
+                          value={customization.firstLineIndent}
+                          onChange={(e) =>
+                            updateCustom(
+                              'firstLineIndent',
+                              e.target.value as ExportFirstLineIndentOption
+                            )
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+                        >
+                          <option value="chapter-default">{t('export.chapterDefault')}</option>
+                          <option value="none">{t('export.indentNone')}</option>
+                          <option value="small">{t('export.indentSmall')}</option>
+                          <option value="book">{t('export.indentBook')}</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Pagination checkboxes */}
+                  <div className="flex flex-wrap items-center gap-5 pt-2.5 border-t border-neutral-100 dark:border-neutral-800 text-xs">
+                    <label className="flex items-center gap-1.5 cursor-pointer text-neutral-700 dark:text-neutral-300">
+                      <input
+                        type="checkbox"
+                        checked={customization.showPageNumbers}
+                        onChange={(e) => updateCustom('showPageNumbers', e.target.checked)}
+                        className="rounded text-amber-600"
+                      />
+                      <span>{t('export.showPageNumbers')}</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer text-neutral-700 dark:text-neutral-300">
+                      <input
+                        type="checkbox"
+                        checked={customization.chapterStartsNewPage}
+                        onChange={(e) => updateCustom('chapterStartsNewPage', e.target.checked)}
+                        className="rounded text-amber-600"
+                      />
+                      <span>{t('export.chapterPageBreaks')}</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Empty State if user has no projects yet */}
@@ -543,17 +943,21 @@ export const ExportModal: React.FC = () => {
 
           {/* Printable Document Preview Area */}
           {projectToExport && (
-            <div className="print-container bg-white dark:bg-neutral-950 px-8 py-10 sm:px-14 sm:py-14 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-xs text-neutral-900 dark:text-neutral-100 space-y-12">
+            <div
+              className={`print-container bg-white dark:bg-neutral-950 ${getPreviewContainerPaddingClass(
+                customization.marginPreset
+              )} border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-xs text-neutral-900 dark:text-neutral-100 space-y-12`}
+            >
               {/* PAGE 1: DEDICATED PRINT COVER PAGE */}
               {includeCoverPage && (
                 <section
                   className={
-                    projectToExport.coverImage
+                    projectToExport.coverImage && customization.coverSize === 'full-bleed'
                       ? 'print-cover-page print-cover-page-fullbleed flex flex-col items-center justify-center text-center py-6 sm:py-8 border-b border-neutral-200 dark:border-neutral-800'
                       : 'print-cover-page flex flex-col items-center justify-center text-center py-8 sm:py-12 border-b border-neutral-200 dark:border-neutral-800'
                   }
                 >
-                  <span className="no-print mb-5 text-[10px] font-mono uppercase tracking-widest px-2.5 py-1 rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-500">
+                  <span className="no-print mb-5 text-[10px] font-mono uppercase tracking-widest text-neutral-500">
                     {t('export.coverPageBadge')}
                   </span>
 
@@ -562,11 +966,30 @@ export const ExportModal: React.FC = () => {
                       src={projectToExport.coverImage}
                       alt={projectToExport.coverImageAlt || projectToExport.title}
                       referrerPolicy="no-referrer"
-                      className="print-cover-image-fullbleed w-full max-w-[440px] aspect-[210/297] object-cover rounded-lg shadow-xl border border-neutral-200/80 dark:border-neutral-800"
+                      style={
+                        {
+                          '--print-cover-width': `${Math.round(
+                            getCoverSizeWidthFactor(customization.coverSize) * 100
+                          )}%`,
+                        } as React.CSSProperties
+                      }
+                      className={`${
+                        customization.coverSize === 'full-bleed'
+                          ? 'print-cover-image-fullbleed'
+                          : 'print-cover-image-framed'
+                      } w-full ${getPreviewCoverMaxWidthClass(customization.coverSize)} ${
+                        customization.coverFit === 'cover'
+                          ? customization.coverSize === 'full-bleed'
+                            ? 'aspect-[210/297] object-cover'
+                            : 'aspect-[16/25] object-cover'
+                          : 'h-auto object-contain bg-neutral-50 dark:bg-neutral-900'
+                      } rounded-lg shadow-xl border border-neutral-200/80 dark:border-neutral-800 transition-all`}
                     />
                   ) : (
                     <div
-                      className="w-full max-w-[340px] aspect-[16/25] rounded-lg border border-neutral-300 dark:border-neutral-700 p-8 flex flex-col items-center justify-between text-center shadow-md"
+                      className={`w-full ${getPreviewCoverMaxWidthClass(
+                        customization.coverSize
+                      )} aspect-[16/25] rounded-lg border border-neutral-300 dark:border-neutral-700 p-8 flex flex-col items-center justify-between text-center shadow-md transition-all`}
                       style={{
                         backgroundColor: projectToExport.projectColor
                           ? `${projectToExport.projectColor}14`
@@ -676,7 +1099,7 @@ export const ExportModal: React.FC = () => {
 
                   {sortedChapters.map((ch, idx) => {
                     const draftSrc = getChapterDraftSource(ch);
-                    const fmt = normalizeChapterFormatting(ch.formatting);
+                    const fmt = resolveEffectiveExportFormatting(ch.formatting, customization);
                     const renderedDraft = draftSrc.plain
                       ? renderSanitizedHtmlToReact(draftSrc.html, draftSrc.plain, fmt)
                       : null;
@@ -684,7 +1107,13 @@ export const ExportModal: React.FC = () => {
                     return (
                       <article
                         key={ch.id}
-                        className={idx > 0 ? 'print-chapter-break pt-4' : 'pt-2'}
+                        className={
+                          idx > 0
+                            ? customization.chapterStartsNewPage
+                              ? 'print-chapter-break pt-4'
+                              : 'pt-6 border-t border-neutral-200/80 dark:border-neutral-800'
+                            : 'pt-2'
+                        }
                       >
                         <header className="print-chapter-heading text-center mb-8 space-y-1.5">
                           <div className="text-xs font-mono uppercase tracking-[0.22em] text-neutral-400">
@@ -698,8 +1127,8 @@ export const ExportModal: React.FC = () => {
 
                         {renderedDraft ? (
                           <div
-                            className="print-prose text-neutral-800 dark:text-neutral-200"
-                            style={getChapterPrintStyle(ch)}
+                            className={`print-prose ${proseForceClasses} text-neutral-800 dark:text-neutral-200`}
+                            style={getChapterPrintStyle(ch, customization)}
                           >
                             {renderedDraft}
                           </div>
@@ -867,7 +1296,10 @@ export const ExportModal: React.FC = () => {
                       <div className="space-y-10">
                         {sortedChapters.map((ch, idx) => {
                           const draftSrc = getChapterDraftSource(ch);
-                          const fmt = normalizeChapterFormatting(ch.formatting);
+                          const fmt = resolveEffectiveExportFormatting(
+                            ch.formatting,
+                            customization
+                          );
                           const renderedDraft = draftSrc.plain
                             ? renderSanitizedHtmlToReact(draftSrc.html, draftSrc.plain, fmt)
                             : null;
@@ -877,7 +1309,13 @@ export const ExportModal: React.FC = () => {
                             <article
                               key={ch.id}
                               className={`space-y-4 ${
-                                idx > 0 ? 'print-chapter-break pt-4 border-t border-neutral-200/80 dark:border-neutral-800' : ''
+                                idx > 0
+                                  ? `${
+                                      customization.chapterStartsNewPage
+                                        ? 'print-chapter-break '
+                                        : ''
+                                    }pt-4 border-t border-neutral-200/80 dark:border-neutral-800`
+                                  : ''
                               }`}
                             >
                               <div className="print-chapter-heading p-4 border border-neutral-200 dark:border-neutral-800 rounded-lg bg-neutral-50/70 dark:bg-neutral-900/60 space-y-2 text-xs">
@@ -924,11 +1362,11 @@ export const ExportModal: React.FC = () => {
                                 )}
                               </div>
 
-                              {/* Full Chapter Draft Prose honoring Writing Section paragraph & line settings */}
+                              {/* Full Chapter Draft Prose honoring Writing Section + Customize Menu settings */}
                               {renderedDraft ? (
                                 <div
-                                  className="print-prose text-neutral-800 dark:text-neutral-200 pt-1"
-                                  style={getChapterPrintStyle(ch)}
+                                  className={`print-prose ${proseForceClasses} text-neutral-800 dark:text-neutral-200 pt-1`}
+                                  style={getChapterPrintStyle(ch, customization)}
                                 >
                                   {renderedDraft}
                                 </div>

@@ -5,6 +5,7 @@ import { StatusBadge } from '../common/StatusBadge';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { calculateExactPercentage, formatPercentage } from '../../utils/completeness';
 import { translateStatus, translateTemplate } from '../../utils/i18n';
+import { getOptimizedImageKitUrl } from '../../utils/imagekit';
 import { Project, ProjectStatus } from '../../types';
 import {
   LayoutGrid,
@@ -266,7 +267,11 @@ export const ProjectListView: React.FC = () => {
                   <div className="flex items-center gap-3 overflow-hidden">
                     {project.coverImage ? (
                       <img
-                        src={project.coverImage}
+                        src={getOptimizedImageKitUrl(project.coverImage, {
+                          width: 240,
+                          quality: 82,
+                          format: 'auto',
+                        })}
                         alt={project.title}
                         referrerPolicy="no-referrer"
                         className="w-12 aspect-[16/25] object-cover rounded shadow-xs shrink-0 cursor-pointer"
@@ -403,7 +408,11 @@ export const ProjectListView: React.FC = () => {
 
                 {project.coverImage ? (
                   <img
-                    src={project.coverImage}
+                    src={getOptimizedImageKitUrl(project.coverImage, {
+                      width: 180,
+                      quality: 82,
+                      format: 'auto',
+                    })}
                     alt={project.title}
                     referrerPolicy="no-referrer"
                     className="w-9 aspect-[16/25] object-cover rounded shadow-xs shrink-0"

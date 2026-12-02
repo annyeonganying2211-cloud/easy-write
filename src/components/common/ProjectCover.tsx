@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { BookOpen } from 'lucide-react';
+import { getOptimizedImageKitUrl } from '../../utils/imagekit';
 
 interface ProjectCoverProps {
   title: string;
@@ -10,6 +11,13 @@ interface ProjectCoverProps {
   aspectRatio?: 'book' | 'square' | 'wide';
   size?: 'sm' | 'md' | 'lg' | 'xl';
 }
+
+const COVER_TRANSFORMS: Record<'sm' | 'md' | 'lg' | 'xl', { width: number; height: number }> = {
+  sm: { width: 128, height: 200 },
+  md: { width: 256, height: 400 },
+  lg: { width: 512, height: 800 },
+  xl: { width: 640, height: 1000 },
+};
 
 export const ProjectCover: React.FC<ProjectCoverProps> = ({
   title,
@@ -44,12 +52,20 @@ export const ProjectCover: React.FC<ProjectCoverProps> = ({
   };
 
   const containerClass = sizeClasses[size] || sizeClasses.md;
+  const dims = COVER_TRANSFORMS[size] || COVER_TRANSFORMS.md;
+  const optimizedCoverSrc = getOptimizedImageKitUrl(coverImage, {
+    width: dims.width,
+    height: dims.height,
+    cropMode: 'at_max',
+    format: 'auto',
+    quality: 85,
+  });
 
-  if (coverImage && !hasError) {
+  if (optimizedCoverSrc && !hasError) {
     return (
       <div className={`relative overflow-hidden rounded-md shadow-xs bg-neutral-100 dark:bg-neutral-800 shrink-0 ${containerClass} ${className}`}>
         <img
-          src={coverImage}
+          src={optimizedCoverSrc}
           alt={coverImageAlt || `${title} cover art`}
           referrerPolicy="no-referrer"
           onError={() => setHasError(true)}

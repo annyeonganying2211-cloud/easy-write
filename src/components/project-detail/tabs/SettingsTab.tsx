@@ -176,7 +176,7 @@ export const SettingsTab: React.FC = () => {
     }
     debounceTimerRef.current = setTimeout(() => {
       flushPendingSave();
-    }, 700);
+    }, 2000);
 
     return () => {
       if (debounceTimerRef.current) {

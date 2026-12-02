@@ -9,7 +9,7 @@ import { AutoInputModal } from './components/auto-input/AutoInputModal';
 import { ExportModal } from './components/export/ExportModal';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { AuthGate } from './components/auth/AuthGate';
-import { Feather } from 'lucide-react';
+import { Feather, ShieldAlert, X } from 'lucide-react';
 
 import { DashboardView } from './components/dashboard/DashboardView';
 import { ProjectListView } from './components/projects/ProjectListView';
@@ -34,12 +34,16 @@ const MainLayout: React.FC = () => {
     isAutoInputOpen,
     isSearchOpen,
     isExportOpen,
+    securitySession,
+    riskAlertDismissed,
+    dismissRiskAlert,
     language,
+    t,
   } = useApp();
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
 
-  // Global Keyboard Shortcuts (Section 31)
+  // Global Keyboard Shortcuts
   useEffect(() => {
     if (!firebaseUser) return;
 
@@ -124,11 +128,11 @@ const MainLayout: React.FC = () => {
         <p className="text-xs font-medium tracking-wide">
           {!authReady
             ? language === 'id'
-              ? 'Menghubungkan ke easywrite...'
-              : 'Connecting to easywrite...'
+              ? 'Memverifikasi sesi aman easywrite...'
+              : 'Verifying secure easywrite session...'
             : language === 'id'
-            ? 'Memuat proyek tersimpan Anda dari Firebase...'
-            : 'Loading your saved projects from Firebase...'}
+            ? 'Memuat ruang kerja Anda dari Cloudflare D1...'
+            : 'Loading your workspace from Cloudflare D1...'}
         </p>
       </div>
     );
@@ -138,14 +142,68 @@ const MainLayout: React.FC = () => {
     return <AuthGate />;
   }
 
+  const showRiskBanner =
+    Boolean(securitySession) &&
+    securitySession!.risk.riskLevel !== 'low' &&
+    !riskAlertDismissed;
+
+  const formatRiskReasons = (reasons: string[]) => {
+    const labels: Record<string, { en: string; id: string }> = {
+      new_device: { en: 'New browser or device', id: 'Browser atau perangkat baru' },
+      new_network: { en: 'New network address', id: 'Jaringan baru' },
+      unverified_email: { en: 'Unverified email', id: 'Email belum terverifikasi' },
+      many_active_sessions: { en: 'Multiple active sessions', id: 'Banyak sesi aktif' },
+      rapid_sign_in_velocity: { en: 'Frequent recent sign-ins', id: 'Frekuensi login tinggi' },
+    };
+    return reasons
+      .map((r) => (labels[r] ? labels[r][language] : r))
+      .join(' · ');
+  };
+
   return (
     <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 flex flex-col md:flex-row antialiased selection:bg-amber-100 selection:text-amber-900 dark:selection:bg-amber-900/40 dark:selection:text-amber-200">
       {/* Sidebar navigation */}
       <Sidebar isMobileOpen={isMobileNavOpen} setIsMobileOpen={setIsMobileNavOpen} />
 
-      {/* Main Content Area (hidden on print when ExportModal is open so only the formatted manuscript prints) */}
+      {/* Main Content Area */}
       <div className={`flex-1 flex flex-col min-w-0 ${isExportOpen ? 'no-print' : ''}`}>
         <Header onToggleMobileMenu={() => setIsMobileNavOpen(true)} />
+
+        {showRiskBanner && securitySession && (
+          <div className="no-print mx-4 sm:mx-6 lg:mx-8 mt-4 px-4 py-3 rounded-xl border border-amber-300/80 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+              <div>
+                <div className="font-semibold">{t('security.alertTitle')}</div>
+                <div className="text-amber-800 dark:text-amber-200/80 mt-0.5">
+                  {formatRiskReasons(securitySession.risk.reasons)} ({securitySession.deviceLabel} ·{' '}
+                  {securitySession.ipMasked})
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveProjectId(null);
+                  setActivePage('settings');
+                  dismissRiskAlert();
+                }}
+                className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-900 text-white dark:bg-amber-200 dark:text-amber-950 hover:opacity-90 transition-opacity whitespace-nowrap"
+              >
+                {t('security.reviewSessions')}
+              </button>
+              <button
+                type="button"
+                onClick={dismissRiskAlert}
+                className="p-1.5 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 rounded-lg transition-colors"
+                aria-label={t('security.dismiss')}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto">
           {activePage === 'dashboard' && <DashboardView />}

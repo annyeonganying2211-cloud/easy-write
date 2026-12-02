@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { NumericInput } from '../common/NumericInput';
+import { ConfirmModal } from '../common/ConfirmModal';
 import {
   Settings,
   User,
@@ -14,7 +15,15 @@ import {
   Save,
   LogOut,
   ShieldCheck,
+  ShieldAlert,
   Globe,
+  RotateCcw,
+  RefreshCw,
+  Database,
+  Clock,
+  Monitor,
+  History,
+  FileJson,
 } from 'lucide-react';
 
 export const GlobalSettingsView: React.FC = () => {
@@ -31,13 +40,25 @@ export const GlobalSettingsView: React.FC = () => {
     t,
     exportWorkspaceData,
     importWorkspaceData,
+    resetWorkspaceData,
     showToast,
+    databaseInfo,
+    securitySession,
+    securityOverview,
+    isLoadingSecurity,
+    refreshSecurityOverview,
+    revokeSession,
+    revokeOtherSessions,
   } = useApp();
 
   const [authorName, setAuthorName] = useState(settings.authorName);
   const [penName, setPenName] = useState(settings.penName);
   const [dailyGoal, setDailyGoal] = useState<number>(settings.dailyGoal);
   const [widgets, setWidgets] = useState(settings.dashboardWidgets);
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+  const [isRevokeOthersOpen, setIsRevokeOthersOpen] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
 
   useEffect(() => {
     setAuthorName(settings.authorName);
@@ -45,6 +66,12 @@ export const GlobalSettingsView: React.FC = () => {
     setDailyGoal(settings.dailyGoal);
     setWidgets(settings.dashboardWidgets);
   }, [settings]);
+
+  useEffect(() => {
+    if (firebaseUser) {
+      void refreshSecurityOverview();
+    }
+  }, [firebaseUser, refreshSecurityOverview]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,7 +86,11 @@ export const GlobalSettingsView: React.FC = () => {
   const handleToggleWidget = (widgetKey: keyof typeof widgets) => {
     const updated = { ...widgets, [widgetKey]: !widgets[widgetKey] };
     setWidgets(updated);
-    updateSettings({ dashboardWidgets: updated });
+    void updateSettings({ dashboardWidgets: updated });
+  };
+
+  const handleIdleTimeoutChange = (minutes: number) => {
+    void updateSettings({ idleTimeoutMinutes: minutes });
   };
 
   const handleDownloadBackup = async () => {
@@ -89,7 +120,55 @@ export const GlobalSettingsView: React.FC = () => {
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
+
+  const handleConfirmReset = async () => {
+    setIsResetModalOpen(false);
+    setIsResetting(true);
+    try {
+      await resetWorkspaceData();
+    } finally {
+      setIsResetting(false);
+    }
+  };
+
+  const handleRevokeSingle = async (sessionId: string) => {
+    setRevokingId(sessionId);
+    try {
+      await revokeSession(sessionId);
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  const handleConfirmRevokeOthers = async () => {
+    setIsRevokeOthersOpen(false);
+    await revokeOtherSessions();
+  };
+
+  const formatAuditEventLabel = (eventType: string): string => {
+    const map: Record<string, { en: string; id: string }> = {
+      login_verified: { en: 'Verified sign-in', id: 'Login terverifikasi' },
+      login_new_device: { en: 'Sign-in from new device', id: 'Login dari perangkat baru' },
+      logout: { en: 'Signed out', id: 'Keluar dari akun' },
+      idle_timeout_logout: { en: 'Auto-locked after inactivity', id: 'Kunci otomatis saat diam' },
+      session_revoked: { en: 'Device session revoked', id: 'Sesi perangkat dicabut' },
+      sessions_revoked_others: { en: 'Other sessions signed out', id: 'Perangkat lain dikeluarkan' },
+      backup_json_exported: { en: 'Exported JSON backup', id: 'Ekspor cadangan JSON' },
+      backup_json_restored: { en: 'Restored JSON backup', id: 'Pulihkan cadangan JSON' },
+      workspace_reset: { en: 'Workspace data reset', id: 'Reset data ruang kerja' },
+    };
+    return map[eventType] ? map[eventType][language] : eventType;
+  };
+
+  const dateLocale = language === 'id' ? 'id-ID' : 'en-US';
+  const currentRiskLevel = securitySession?.risk.riskLevel || 'low';
+  const idleMinutes =
+    typeof settings.idleTimeoutMinutes === 'number' ? settings.idleTimeoutMinutes : 30;
+  const activeSessions = securityOverview?.sessions || [];
+  const otherSessionCount = activeSessions.filter((s) => !s.isCurrent).length;
+  const auditLogs = securityOverview?.auditLogs || [];
 
   return (
     <div className="max-w-4xl mx-auto space-y-8 pb-20">
@@ -99,20 +178,26 @@ export const GlobalSettingsView: React.FC = () => {
           <Settings className="w-4 h-4 text-amber-600" />
           <span>{t('settings.title')}</span>
         </h2>
-        <p className="text-xs text-neutral-500 mt-0.5">
-          {t('settings.subtitle')}
-        </p>
+        <p className="text-xs text-neutral-500 mt-0.5">{t('settings.subtitle')}</p>
       </div>
 
-      {/* Connected Firebase Account */}
+      {/* Connected Google Account & Cloudflare D1 Storage */}
       {firebaseUser && (
-        <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
-          <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
-            <ShieldCheck className="w-4 h-4 text-amber-600" />
-            <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-              {t('settings.accountTitle')}
-            </h3>
+        <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-5">
+          <div className="flex items-center justify-between gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-amber-600" />
+              <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                {t('settings.accountTitle')}
+              </h3>
+            </div>
+            <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400">
+              {databaseInfo?.provider === 'cloudflare-d1'
+                ? `Cloudflare D1${databaseInfo.databaseIdMasked ? ` · ${databaseInfo.databaseIdMasked}` : ''}`
+                : 'D1 SQLite Engine'}
+            </span>
           </div>
+
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               {firebaseUser.photoURL ? (
@@ -131,15 +216,21 @@ export const GlobalSettingsView: React.FC = () => {
                 <div className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
                   {firebaseUser.displayName || 'Google Account'}
                 </div>
-                <div className="text-xs text-neutral-500">
-                  {firebaseUser.email}
+                <div className="text-xs text-neutral-500 flex flex-wrap items-center gap-2">
+                  <span>{firebaseUser.email}</span>
+                  <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    ·{' '}
+                    {securityOverview?.emailVerified ?? securitySession?.emailVerified ?? true
+                      ? t('security.verifiedEmail')
+                      : t('security.unverifiedEmail')}
+                  </span>
                 </div>
               </div>
             </div>
             <button
               type="button"
               onClick={signOut}
-              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors"
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>{t('settings.signOut')}</span>
@@ -148,8 +239,232 @@ export const GlobalSettingsView: React.FC = () => {
         </section>
       )}
 
+      {/* Security & Login Risk Management */}
+      {firebaseUser && (
+        <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
+            <div className="flex items-center gap-2">
+              {currentRiskLevel === 'low' ? (
+                <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              )}
+              <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                {t('security.title')}
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              <span
+                className={`text-[11px] font-semibold uppercase tracking-wide ${
+                  currentRiskLevel === 'low'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : currentRiskLevel === 'medium'
+                    ? 'text-amber-700 dark:text-amber-400'
+                    : 'text-rose-700 dark:text-rose-400'
+                }`}
+              >
+                {currentRiskLevel === 'low'
+                  ? t('security.riskLow')
+                  : currentRiskLevel === 'medium'
+                  ? t('security.riskMedium')
+                  : t('security.riskHigh')}
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshSecurityOverview()}
+                disabled={isLoadingSecurity}
+                className="p-1.5 text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-lg transition-colors"
+                title={language === 'id' ? 'Segarkan status keamanan' : 'Refresh security overview'}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSecurity ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          <p className="text-xs text-neutral-500 leading-relaxed">{t('security.subtitle')}</p>
+
+          {/* Inactivity Auto-Lock Selector */}
+          <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/40 border border-neutral-200/80 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs">
+              <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+              <div>
+                <div className="font-semibold text-neutral-800 dark:text-neutral-200">
+                  {t('security.idleTimeoutLabel')}
+                </div>
+                <div className="text-[11px] text-neutral-500">
+                  {language === 'id'
+                    ? 'Otomatis keluar & bersihkan cache perangkat saat tidak aktif.'
+                    : 'Automatically signs out and clears local device cache when idle.'}
+                </div>
+              </div>
+            </div>
+            <select
+              value={idleMinutes}
+              onChange={(e) => handleIdleTimeoutChange(Number(e.target.value))}
+              className="px-3 py-1.5 text-xs font-medium bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+            >
+              <option value={15}>{t('security.idle15')}</option>
+              <option value={30}>{t('security.idle30')}</option>
+              <option value={60}>{t('security.idle60')}</option>
+              <option value={0}>{t('security.idleOff')}</option>
+            </select>
+          </div>
+
+          {/* Active Sessions List */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200 flex items-center gap-1.5">
+                <Monitor className="w-3.5 h-3.5 text-neutral-500" />
+                <span>
+                  {t('security.activeSessions')} ({activeSessions.length})
+                </span>
+              </h4>
+              {otherSessionCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsRevokeOthersOpen(true)}
+                  className="text-xs font-medium text-rose-700 dark:text-rose-400 hover:underline whitespace-nowrap"
+                >
+                  {t('security.revokeOthers')}
+                </button>
+              )}
+            </div>
+
+            <div className="divide-y divide-neutral-100 dark:divide-neutral-800 rounded-xl border border-neutral-200/80 dark:border-neutral-800 overflow-hidden">
+              {activeSessions.length === 0 ? (
+                <div className="p-3 text-xs text-neutral-500">
+                  {securitySession
+                    ? `${securitySession.deviceLabel} · ${securitySession.ipMasked}`
+                    : '—'}
+                </div>
+              ) : (
+                activeSessions.map((sess) => (
+                  <div
+                    key={sess.sessionId}
+                    className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white dark:bg-neutral-900/60"
+                  >
+                    <div className="text-xs space-y-0.5 min-w-0">
+                      <div className="font-medium text-neutral-900 dark:text-neutral-100 flex items-center gap-2">
+                        <span className="truncate">{sess.deviceLabel}</span>
+                        {sess.isCurrent && (
+                          <span className="text-[10px] font-mono uppercase text-emerald-700 dark:text-emerald-400">
+                            · {t('security.currentSession')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-neutral-500">
+                        {sess.ipMasked} ·{' '}
+                        {new Date(sess.lastSeenAt).toLocaleString(dateLocale)}
+                      </div>
+                    </div>
+
+                    {!sess.isCurrent && (
+                      <button
+                        type="button"
+                        disabled={revokingId === sess.sessionId}
+                        onClick={() => void handleRevokeSingle(sess.sessionId)}
+                        className="px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950/70 disabled:opacity-50 whitespace-nowrap self-start sm:self-center"
+                      >
+                        {revokingId === sess.sessionId ? '...' : t('security.revoke')}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Security Audit Log */}
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-semibold text-neutral-800 dark:text-neutral-200 flex items-center gap-1.5">
+              <History className="w-3.5 h-3.5 text-neutral-500" />
+              <span>{t('security.auditLogTitle')}</span>
+            </h4>
+            {auditLogs.length === 0 ? (
+              <p className="text-xs text-neutral-500">{t('security.noAuditLogs')}</p>
+            ) : (
+              <div className="max-h-48 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800 rounded-xl border border-neutral-200/80 dark:border-neutral-800">
+                {auditLogs.slice(0, 12).map((log) => (
+                  <div
+                    key={log.id}
+                    className="px-3 py-2 flex items-center justify-between gap-3 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-medium text-neutral-800 dark:text-neutral-200">
+                        {formatAuditEventLabel(log.eventType)}
+                      </span>
+                      <span className="text-neutral-500 ml-2">
+                        {log.deviceLabel} · {log.ipMasked}
+                      </span>
+                    </div>
+                    <span className="text-neutral-400 font-mono shrink-0">
+                      {new Date(log.createdAt).toLocaleString(dateLocale)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Data Backup & Privacy (Local JSON Archive) */}
+      <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-5">
+        <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
+          <FileJson className="w-4 h-4 text-amber-600" />
+          <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {t('settings.backupTitle')}
+          </h3>
+        </div>
+        <p className="text-xs text-neutral-500 leading-relaxed">{t('settings.backupDesc')}</p>
+
+        <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/40 border border-neutral-200/80 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+              <FileJson className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>{language === 'id' ? 'Cadangan Berkas JSON Lokal' : 'Local JSON File Backup'}</span>
+            </div>
+            <p className="text-[11px] text-neutral-500 leading-relaxed">
+              {language === 'id'
+                ? 'Unduh salinan lengkap ruang kerja Anda sebagai berkas .json untuk penyimpanan offline atau pemulihan manual kapan saja.'
+                : 'Download a standalone .json archive of your workspace for offline safekeeping or manual restore anytime.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleDownloadBackup}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 rounded-lg hover:bg-neutral-800 dark:hover:bg-neutral-200 transition-colors whitespace-nowrap"
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              <span>{t('settings.exportJson')}</span>
+            </button>
+            <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 border border-neutral-200 dark:border-neutral-700 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-700 cursor-pointer transition-colors whitespace-nowrap">
+              <Upload className="w-3.5 h-3.5" />
+              <span>{t('settings.restoreJson')}</span>
+              <input type="file" accept=".json" onChange={handleImportFile} className="hidden" />
+            </label>
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800 flex justify-end">
+          <button
+            type="button"
+            disabled={isResetting}
+            onClick={() => setIsResetModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-950/70 disabled:opacity-50 transition-colors"
+          >
+            <RotateCcw className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`} />
+            <span>{isResetting ? t('settings.resettingData') : t('settings.resetData')}</span>
+          </button>
+        </div>
+      </section>
+
       {/* Author Profile Form */}
-      <form onSubmit={handleSaveProfile} className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
+      <form
+        onSubmit={handleSaveProfile}
+        className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4"
+      >
         <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
           <User className="w-4 h-4 text-amber-600" />
           <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
@@ -215,9 +530,7 @@ export const GlobalSettingsView: React.FC = () => {
             {t('settings.languageTitle')}
           </h3>
         </div>
-        <p className="text-xs text-neutral-500">
-          {t('settings.languageDesc')}
-        </p>
+        <p className="text-xs text-neutral-500">{t('settings.languageDesc')}</p>
 
         <div className="grid grid-cols-2 gap-3 max-w-sm">
           <button
@@ -253,9 +566,7 @@ export const GlobalSettingsView: React.FC = () => {
         <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 border-b border-neutral-100 dark:border-neutral-800 pb-3">
           {t('settings.appearanceTitle')}
         </h3>
-        <p className="text-xs text-neutral-500">
-          {t('settings.appearanceDesc')}
-        </p>
+        <p className="text-xs text-neutral-500">{t('settings.appearanceDesc')}</p>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 max-w-lg">
           <button
@@ -290,7 +601,9 @@ export const GlobalSettingsView: React.FC = () => {
             type="button"
             onClick={() => setThemePreference('system')}
             aria-pressed={themePreference === 'system'}
-            title={`${t('settings.systemTheme')} (${resolvedTheme === 'dark' ? t('settings.darkTheme') : t('settings.lightTheme')})`}
+            title={`${t('settings.systemTheme')} (${
+              resolvedTheme === 'dark' ? t('settings.darkTheme') : t('settings.lightTheme')
+            })`}
             className={`flex items-center justify-center gap-2.5 p-3 rounded-lg border text-xs font-medium transition-all ${
               themePreference === 'system'
                 ? 'border-neutral-900 dark:border-neutral-100 bg-neutral-100 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 shadow-xs font-semibold'
@@ -303,7 +616,7 @@ export const GlobalSettingsView: React.FC = () => {
         </div>
       </section>
 
-      {/* Dashboard Widget Customization (Section 34) */}
+      {/* Dashboard Widget Customization */}
       <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
         <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
           <Sliders className="w-4 h-4 text-amber-600" />
@@ -311,9 +624,7 @@ export const GlobalSettingsView: React.FC = () => {
             {t('settings.widgetsTitle')}
           </h3>
         </div>
-        <p className="text-xs text-neutral-500">
-          {t('settings.widgetsDesc')}
-        </p>
+        <p className="text-xs text-neutral-500">{t('settings.widgetsDesc')}</p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           {[
@@ -340,7 +651,7 @@ export const GlobalSettingsView: React.FC = () => {
         </div>
       </section>
 
-      {/* Keyboard Shortcuts Reference (Section 31) */}
+      {/* Keyboard Shortcuts Reference */}
       <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
         <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
           <Keyboard className="w-4 h-4 text-amber-600" />
@@ -357,7 +668,10 @@ export const GlobalSettingsView: React.FC = () => {
             { key: 'D', desc: t('settings.shortcutDashboard') },
             { key: 'Esc', desc: t('settings.shortcutEsc') },
           ].map(({ key, desc }) => (
-            <div key={key} className="p-2.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/30 flex items-center justify-between">
+            <div
+              key={key}
+              className="p-2.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/30 flex items-center justify-between"
+            >
               <span className="text-neutral-600 dark:text-neutral-400">{desc}</span>
               <kbd className="px-2 py-0.5 rounded bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 font-mono text-[11px] font-semibold">
                 {key}
@@ -367,30 +681,25 @@ export const GlobalSettingsView: React.FC = () => {
         </div>
       </section>
 
-      {/* Backup & Data Privacy (Section 35 & 36) */}
-      <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
-        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 border-b border-neutral-100 dark:border-neutral-800 pb-3">
-          {t('settings.backupTitle')}
-        </h3>
-        <p className="text-xs text-neutral-500 leading-relaxed">
-          {t('settings.backupDesc')}
-        </p>
+      <ConfirmModal
+        isOpen={isResetModalOpen}
+        title={t('settings.resetConfirmTitle')}
+        message={t('settings.resetConfirmMessage')}
+        confirmLabel={t('settings.resetConfirmCta')}
+        isDestructive
+        onConfirm={handleConfirmReset}
+        onCancel={() => setIsResetModalOpen(false)}
+      />
 
-        <div className="flex flex-wrap gap-3 pt-2">
-          <button
-            onClick={handleDownloadBackup}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 rounded-lg hover:bg-neutral-800"
-          >
-            <FileDown className="w-3.5 h-3.5" />
-            <span>{t('settings.exportJson')}</span>
-          </button>
-          <label className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 rounded-lg hover:bg-neutral-200 cursor-pointer">
-            <Upload className="w-3.5 h-3.5" />
-            <span>{t('settings.restoreJson')}</span>
-            <input type="file" accept=".json" onChange={handleImportFile} className="hidden" />
-          </label>
-        </div>
-      </section>
+      <ConfirmModal
+        isOpen={isRevokeOthersOpen}
+        title={t('security.revokeOthersTitle')}
+        message={t('security.revokeOthersMessage')}
+        confirmLabel={t('security.revokeOthers')}
+        isDestructive
+        onConfirm={handleConfirmRevokeOthers}
+        onCancel={() => setIsRevokeOthersOpen(false)}
+      />
     </div>
   );
 };

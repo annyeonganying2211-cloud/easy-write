@@ -26,6 +26,9 @@ import {
   ThemePreference,
   ResolvedTheme,
   ImageMetadata,
+  SecuritySessionInfo,
+  SecurityOverviewData,
+  DatabaseProviderInfo,
 } from '../types';
 import {
   auth,
@@ -33,31 +36,31 @@ import {
   signOutUser,
 } from '../firebase';
 import {
-  ensureUserProfileInFirestore,
-  subscribeToUserProfile,
-  updateUserProfileInFirestore,
-  recordUserStreakInFirestore,
-  subscribeToUserProjects,
-  createProjectInFirestore,
-  updateProjectInFirestore,
-  deleteProjectInFirestore,
-  subscribeToUserChapterContents,
-  upsertProjectChapterContentsInFirestore,
-  deleteChapterContentInFirestore,
-  deleteProjectChapterContentsInFirestore,
-  makeChapterContentKey,
-  getChapterContentDocId,
-  ChapterContentRecord,
-  subscribeToUserActivities,
-  createActivityInFirestore,
-  deleteActivityInFirestore,
-  createChapterSnapshotInFirestore,
-  deleteChapterSnapshotInFirestore,
   generateStableId,
-} from '../utils/firestoreRepository';
-import {
   getLocalSettings,
   saveLocalSettings,
+  getUserLocalFallbackProjects,
+  clearUserLocalFallbackProjects,
+  clearLocalWorkspaceCache,
+  setActiveSecuritySessionId,
+  setOnSessionRevokedHandler,
+  establishSecuritySessionApi,
+  logoutSecuritySessionApi,
+  fetchSecurityOverviewApi,
+  revokeSessionApi,
+  revokeOtherSessionsApi,
+  recordSecurityAuditApi,
+  fetchWorkspaceD1Api,
+  createProjectD1Api,
+  updateProjectD1Api,
+  deleteProjectD1Api,
+  createActivityD1Api,
+  deleteActivityD1Api,
+  createSnapshotD1Api,
+  deleteSnapshotD1Api,
+  updateSettingsD1Api,
+  importWorkspaceD1Api,
+  resetServerWorkspaceApi,
   uploadImageApi,
   deleteImageApi,
 } from '../utils/api';
@@ -83,6 +86,7 @@ import {
 import {
   StreakOverview,
   appendDateKey,
+  normalizeDateKeys,
   computeSingleStreak,
   computeStreakOverview,
   toLocalDateKey,
@@ -97,8 +101,12 @@ interface ToastItem {
   type: 'info' | 'success' | 'warning';
 }
 
+const MAX_SNAPSHOTS_PER_CHAPTER = 30;
+const MAX_ACTIVITIES = 150;
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
+
 interface AppContextType {
-  // Firebase Auth & Sync State
+  // Auth & Cloudflare D1 Persistence State
   firebaseUser: User | null;
   authReady: boolean;
   isDataLoading: boolean;
@@ -107,9 +115,21 @@ interface AppContextType {
   retryLastSave: () => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
+  databaseInfo: DatabaseProviderInfo | null;
+
+  // Security & Login Risk Management
+  securitySession: SecuritySessionInfo | null;
+  securityOverview: SecurityOverviewData | null;
+  isLoadingSecurity: boolean;
+  riskAlertDismissed: boolean;
+  dismissRiskAlert: () => void;
+  refreshSecurityOverview: () => Promise<void>;
+  revokeSession: (sessionId: string) => Promise<boolean>;
+  revokeOtherSessions: () => Promise<number>;
 
   projects: Project[];
   activities: Activity[];
+  snapshots: ChapterSnapshot[];
   settings: UserSettings;
   streakOverview: StreakOverview;
   theme: 'light' | 'dark';
@@ -121,11 +141,22 @@ interface AppContextType {
   setLanguage: (lang: AppLanguage) => void;
   t: (key: TranslationKey) => string;
   activePage: 'dashboard' | 'projects' | 'characters' | 'progress' | 'settings' | 'project-detail';
-  setActivePage: (page: 'dashboard' | 'projects' | 'characters' | 'progress' | 'settings' | 'project-detail') => void;
+  setActivePage: (
+    page: 'dashboard' | 'projects' | 'characters' | 'progress' | 'settings' | 'project-detail'
+  ) => void;
   activeProjectId: string | null;
   setActiveProjectId: (id: string | null) => void;
-  activeProjectTab: 'overview' | 'plot' | 'writing' | 'characters' | 'worldbuilding' | 'notes' | 'settings';
-  setActiveProjectTab: (tab: 'overview' | 'plot' | 'writing' | 'characters' | 'worldbuilding' | 'notes' | 'settings') => void;
+  activeProjectTab:
+    | 'overview'
+    | 'plot'
+    | 'writing'
+    | 'characters'
+    | 'worldbuilding'
+    | 'notes'
+    | 'settings';
+  setActiveProjectTab: (
+    tab: 'overview' | 'plot' | 'writing' | 'characters' | 'worldbuilding' | 'notes' | 'settings'
+  ) => void;
   selectedCharacterId: string | null;
   setSelectedCharacterId: (id: string | null) => void;
   selectedChapterId: string | null;
@@ -168,6 +199,7 @@ interface AppContextType {
   deleteChapter: (projectId: string, chapterId: string) => Promise<void>;
 
   // Chapter Version History Actions
+  getChapterSnapshots: (projectId: string, chapterId: string) => ChapterSnapshot[];
   createChapterSnapshot: (
     projectId: string,
     chapterId: string,
@@ -194,12 +226,20 @@ interface AppContextType {
 
   // Character Actions
   addCharacter: (projectId: string, character: Partial<Character>) => Promise<void>;
-  updateCharacter: (projectId: string, characterId: string, updates: Partial<Character>) => Promise<void>;
+  updateCharacter: (
+    projectId: string,
+    characterId: string,
+    updates: Partial<Character>
+  ) => Promise<void>;
   deleteCharacter: (projectId: string, characterId: string) => Promise<void>;
 
   // Worldbuilding Actions
   addWorldbuildingEntry: (projectId: string, entry: Partial<WorldbuildingEntry>) => Promise<void>;
-  updateWorldbuildingEntry: (projectId: string, entryId: string, updates: Partial<WorldbuildingEntry>) => Promise<void>;
+  updateWorldbuildingEntry: (
+    projectId: string,
+    entryId: string,
+    updates: Partial<WorldbuildingEntry>
+  ) => Promise<void>;
   deleteWorldbuildingEntry: (projectId: string, entryId: string) => Promise<void>;
 
   // Notes Actions
@@ -209,9 +249,17 @@ interface AppContextType {
 
   // Plot Breakdown Actions
   addPlotPoint: (projectId: string, plotPoint: Partial<PlotPoint>) => Promise<PlotPoint | null>;
-  updatePlotPoint: (projectId: string, plotPointId: string, updates: Partial<PlotPoint>) => Promise<void>;
+  updatePlotPoint: (
+    projectId: string,
+    plotPointId: string,
+    updates: Partial<PlotPoint>
+  ) => Promise<void>;
   deletePlotPoint: (projectId: string, plotPointId: string) => Promise<void>;
-  reorderPlotPoint: (projectId: string, plotPointId: string, direction: 'up' | 'down') => Promise<void>;
+  reorderPlotPoint: (
+    projectId: string,
+    plotPointId: string,
+    direction: 'up' | 'down'
+  ) => Promise<void>;
   createChapterFromPlotPoint: (projectId: string, plotPointId: string) => Promise<Chapter | null>;
 
   // Auto Input & Undo
@@ -224,6 +272,7 @@ interface AppContextType {
   updateSettings: (newSettings: Partial<UserSettings>) => Promise<void>;
   exportWorkspaceData: () => string;
   importWorkspaceData: (jsonString: string) => Promise<boolean>;
+  resetWorkspaceData: () => Promise<boolean>;
 
   // Images
   uploadImage: (params: {
@@ -245,72 +294,66 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 const THEME_STORAGE_KEY = 'easywrite_theme_preference';
 const LANGUAGE_STORAGE_KEY = 'easywrite_language';
 
+function parseIsoMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function sortProjectsByUpdated(list: Project[]): Project[] {
+  return [...list].sort(
+    (a, b) => parseIsoMs(b.updatedAt || b.createdAt) - parseIsoMs(a.updatedAt || a.createdAt)
+  );
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [isDataLoading, setIsDataLoading] = useState(false);
-  const [firestoreFatalError, setFirestoreFatalError] = useState<Error | null>(null);
+  const [databaseInfo, setDatabaseInfo] = useState<DatabaseProviderInfo | null>(null);
 
-  const [rawProjects, setRawProjects] = useState<Project[]>([]);
-  const [chapterContentsMap, setChapterContentsMap] = useState<
-    Record<string, ChapterContentRecord>
-  >({});
+  // Security & Risk Management State
+  const [securitySession, setSecuritySession] = useState<SecuritySessionInfo | null>(null);
+  const [securityOverview, setSecurityOverview] = useState<SecurityOverviewData | null>(null);
+  const [isLoadingSecurity, setIsLoadingSecurity] = useState(false);
+  const [riskAlertDismissed, setRiskAlertDismissed] = useState(false);
+
+  // Workspace State (Cloudflare D1 Single Source of Truth)
+  const [projects, setProjects] = useState<Project[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
+  const [snapshots, setSnapshots] = useState<ChapterSnapshot[]>([]);
   const [settings, setSettings] = useState<UserSettings>(() => {
     const saved = getLocalSettings();
     const storedPref = localStorage.getItem(THEME_STORAGE_KEY) as ThemePreference | null;
-    const pref = storedPref || saved.themePreference || (saved.theme as ThemePreference) || 'system';
-    return { ...saved, themePreference: pref };
+    const pref =
+      storedPref || saved.themePreference || (saved.theme as ThemePreference) || 'system';
+    return {
+      ...saved,
+      themePreference: pref,
+      idleTimeoutMinutes:
+        typeof saved.idleTimeoutMinutes === 'number'
+          ? saved.idleTimeoutMinutes
+          : DEFAULT_IDLE_TIMEOUT_MINUTES,
+    };
   });
 
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const projects = useMemo<Project[]>(() => {
-    return rawProjects.map((project) => {
-      if (!project.chapters || project.chapters.length === 0) return project;
-      let changed = false;
-      const hydratedChapters = project.chapters.map((ch) => {
-        const key = makeChapterContentKey(project.id, ch.id);
-        const ext = chapterContentsMap[key];
-        if (ext) {
-          changed = true;
-          return {
-            ...ch,
-            content: ext.content,
-            contentHtml: ext.contentHtml ?? '',
-            formatting: ext.formatting ?? ch.formatting,
-          };
-        }
-        return ch;
-      });
-      return changed ? { ...project, chapters: hydratedChapters } : project;
-    });
-  }, [rawProjects, chapterContentsMap]);
-
   const projectsRef = useRef<Project[]>(projects);
   projectsRef.current = projects;
 
-  const chapterContentsMapRef = useRef<Record<string, ChapterContentRecord>>(chapterContentsMap);
-  chapterContentsMapRef.current = chapterContentsMap;
-
-  const persistedContentKeysRef = useRef<Set<string>>(new Set());
-  const chapterSaveSeqRef = useRef<Record<string, number>>({});
-  const inFlightChapterContentRef = useRef<Record<string, ChapterContentRecord>>({});
-  const pendingCreatedProjectsRef = useRef<Record<string, Project>>({});
-
   const activitiesRef = useRef<Activity[]>(activities);
   activitiesRef.current = activities;
+
+  const snapshotsRef = useRef<ChapterSnapshot[]>(snapshots);
+  snapshotsRef.current = snapshots;
 
   const settingsRef = useRef<UserSettings>(settings);
   settingsRef.current = settings;
 
   const saveSeqRef = useRef<Record<string, number>>({});
-  const lastFailedSaveRef = useRef<{
-    project: Project;
-    dirtyChapterIds?: string[];
-    syncAllChapterContents?: boolean;
-  } | null>(null);
+  const lastFailedProjectRef = useRef<Project | null>(null);
   const recordedLoginKeyRef = useRef<string | null>(null);
   const recordedWorkKeyRef = useRef<string | null>(null);
   const draftWordLogQueueRef = useRef<
@@ -330,7 +373,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [todayKey, setTodayKey] = useState<string>(() => toLocalDateKey());
 
-  // Keep local calendar date key fresh across midnight & tab returns
   useEffect(() => {
     const syncToday = () => {
       const next = toLocalDateKey();
@@ -338,23 +380,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     const interval = window.setInterval(syncToday, 60000);
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') syncToday();
+      if (document.visibilityState === 'visible') {
+        syncToday();
+      }
     };
-    window.addEventListener('focus', syncToday);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       window.clearInterval(interval);
-      window.removeEventListener('focus', syncToday);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 
+  // Theme preference: 'light' | 'dark' | 'system'
   const [themePreference, setThemePreferenceState] = useState<ThemePreference>(() => {
     const stored = localStorage.getItem(THEME_STORAGE_KEY) as ThemePreference | null;
     if (stored === 'light' || stored === 'dark' || stored === 'system') return stored;
-    const legacy = localStorage.getItem('easywrite_theme') as ResolvedTheme | null;
+    const legacy = localStorage.getItem('easywrite_theme');
     if (legacy === 'light' || legacy === 'dark') return legacy;
-    return settings.themePreference || 'system';
+    return 'system';
   });
 
   const themePreferenceRef = useRef<ThemePreference>(themePreference);
@@ -367,12 +410,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return 'light';
   });
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleChange = (e: MediaQueryListEvent) => {
+      setSystemTheme(e.matches ? 'dark' : 'light');
+    };
+    setSystemTheme(mq.matches ? 'dark' : 'light');
+    if (mq.addEventListener) {
+      mq.addEventListener('change', handleChange);
+      return () => mq.removeEventListener('change', handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
   const resolvedTheme: ResolvedTheme =
     themePreference === 'system' ? systemTheme : themePreference;
 
   const [language, setLanguageState] = useState<AppLanguage>(() => {
-    const stored = localStorage.getItem(LANGUAGE_STORAGE_KEY);
-    return stored === 'id' || stored === 'en' ? stored : 'en';
+    const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
+    return saved === 'id' ? 'id' : 'en';
   });
 
   const languageRef = useRef<AppLanguage>(language);
@@ -381,17 +439,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setLanguage = useCallback((lang: AppLanguage) => {
     setLanguageState(lang);
     localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+    document.documentElement.lang = lang;
   }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
 
   const t = useCallback(
     (key: TranslationKey) => translate(language, key),
     [language]
   );
 
-  useEffect(() => {
-    document.documentElement.lang = language;
-  }, [language]);
-
+  // Navigation State
   const [activePage, setActivePage] = useState<
     'dashboard' | 'projects' | 'characters' | 'progress' | 'settings' | 'project-detail'
   >('dashboard');
@@ -402,50 +462,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedCharacterId, setSelectedCharacterId] = useState<string | null>(null);
   const [selectedChapterId, setSelectedChapterId] = useState<string | null>(null);
 
-  // Modals
+  const handleSetActiveProjectId = useCallback((id: string | null) => {
+    setActiveProjectId((prev) => {
+      if (prev !== id) {
+        setSelectedChapterId(null);
+      }
+      return id;
+    });
+  }, []);
+
+  // Modals State
   const [isNewProjectOpen, setIsNewProjectOpen] = useState(false);
   const [isAutoInputOpen, setIsAutoInputOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [exportTargetProject, setExportTargetProject] = useState<Project | null>(null);
 
-  // Toasts
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  // Undo & Toast Notifications
   const [lastUndoneActivity, setLastUndoneActivity] = useState<Activity | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const showToast = useCallback((message: string, type: 'info' | 'success' | 'warning' = 'info') => {
-    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev, { id, message, type }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
-  }, []);
+  const showToast = useCallback(
+    (message: string, type: 'info' | 'success' | 'warning' = 'info') => {
+      const id = generateStableId('toast');
+      setToasts((prev) => [...prev, { id, message, type }]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 4500);
+    },
+    []
+  );
 
   const removeToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const handleSetActiveProjectId = useCallback((id: string | null) => {
-    setActiveProjectId(id);
-    if (id === null) {
-      setActiveProjectTab('overview');
-      setSelectedCharacterId(null);
-      setSelectedChapterId(null);
-    }
-  }, []);
-
-  // Listen to OS system theme changes
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const listener = (e: MediaQueryListEvent) => {
-      setSystemTheme(e.matches ? 'dark' : 'light');
-    };
-    mq.addEventListener('change', listener);
-    return () => mq.removeEventListener('change', listener);
-  }, []);
-
-  // Apply resolved theme class to document element
   useEffect(() => {
     const root = document.documentElement;
     if (resolvedTheme === 'dark') {
@@ -457,423 +508,368 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [resolvedTheme]);
 
-  // Listen for Firebase Auth state changes
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-    });
-    return () => unsub();
+  // =========================================================================
+  // Security & Risk Management Helpers
+  // =========================================================================
+
+  const refreshSecurityOverview = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setIsLoadingSecurity(true);
+    try {
+      const overview = await fetchSecurityOverviewApi();
+      if (overview) {
+        setSecurityOverview(overview);
+        setDatabaseInfo(overview.database);
+      }
+    } finally {
+      setIsLoadingSecurity(false);
+    }
   }, []);
 
-  // Sync user profile, projects, and activities from Firestore when authenticated
-  useEffect(() => {
-    if (!authReady) return;
-
-    if (!firebaseUser) {
-      setRawProjects([]);
-      setChapterContentsMap({});
-      persistedContentKeysRef.current = new Set();
-      inFlightChapterContentRef.current = {};
-      pendingCreatedProjectsRef.current = {};
-      chapterSaveSeqRef.current = {};
-      setActivities([]);
-      setActiveProjectId(null);
-      setActiveProjectTab('overview');
-      setSelectedCharacterId(null);
-      setSelectedChapterId(null);
-      setIsDataLoading(false);
-      setSaveStatus('idle');
-      setSaveError(null);
-      return;
-    }
-
-    let isCancelled = false;
-    let unsubProjects: (() => void) | null = null;
-    let unsubChapterContents: (() => void) | null = null;
-    let unsubActivities: (() => void) | null = null;
-    let unsubProfile: (() => void) | null = null;
-
-    const uid = firebaseUser.uid;
-    const defaultProfile: UserSettings = {
-      ...defaultUserSettings,
-      authorName: firebaseUser.displayName || defaultUserSettings.authorName,
-      penName: firebaseUser.displayName || defaultUserSettings.penName,
-      themePreference: themePreferenceRef.current,
-    };
-
-    setIsDataLoading(true);
-
-    async function bootstrapWorkspace() {
-      try {
-        const { settings: loadedSettings } = await ensureUserProfileInFirestore(
-          uid,
-          defaultProfile
-        );
-
-        if (isCancelled) return;
-
-        // Record actual login for today if not already recorded on this account
-        const loginDayKey = toLocalDateKey();
-        const existingLoginDates = loadedSettings.loginDates || [];
-        let hydratedSettings = loadedSettings;
-
-        if (!existingLoginDates.includes(loginDayKey)) {
-          const nextLoginDates = appendDateKey(existingLoginDates, loginDayKey, MAX_TRACKED_DATES);
-          const nextBestLogin = computeSingleStreak(
-            nextLoginDates,
-            loadedSettings.bestLoginStreak || 0,
-            loginDayKey
-          ).bestStreak;
-
-          hydratedSettings = {
-            ...loadedSettings,
-            loginDates: nextLoginDates,
-            bestLoginStreak: nextBestLogin,
-          };
-          recordedLoginKeyRef.current = `${uid}:${loginDayKey}`;
-
-          recordUserStreakInFirestore(uid, {
-            loginDates: nextLoginDates,
-            bestLoginStreak: nextBestLogin,
-          }).catch((err) => {
-            console.error('Failed to persist login streak date:', err);
-          });
-        } else {
-          recordedLoginKeyRef.current = `${uid}:${loginDayKey}`;
-        }
-
-        setSettings(hydratedSettings);
-        saveLocalSettings(hydratedSettings);
-
-        // Sync theme preference cleanly between local choice and Firestore account profile
-        const savedRemoteTheme = hydratedSettings.themePreference;
-        const storedLocalTheme = localStorage.getItem(THEME_STORAGE_KEY);
-        const hasLocalExplicitTheme =
-          storedLocalTheme === 'light' || storedLocalTheme === 'dark';
-
-        if (savedRemoteTheme === 'light' || savedRemoteTheme === 'dark') {
-          if (savedRemoteTheme !== themePreferenceRef.current) {
-            themePreferenceRef.current = savedRemoteTheme;
-            setThemePreferenceState(savedRemoteTheme);
-            localStorage.setItem(THEME_STORAGE_KEY, savedRemoteTheme);
-          }
-        } else if (hasLocalExplicitTheme) {
-          // Preserve user's explicit local Light/Dark selection and sync it to their account
-          updateUserProfileInFirestore(uid, { themePreference: storedLocalTheme }).catch((err) => {
-            console.error('Failed to sync local theme preference:', err);
-          });
-        }
-
-        if (isCancelled) return;
-
-        let projectsLoaded = false;
-        let chapterContentsLoaded = false;
-        let initialProfileSynced = false;
-        const markInitialLoadIfReady = () => {
-          if (projectsLoaded && chapterContentsLoaded) {
-            setIsDataLoading(false);
-          }
-        };
-        const removeExampleProjectsKey = `easywrite_remove_example_v2_${uid}`;
-        const removeExampleActivitiesKey = `easywrite_remove_example_acts_v2_${uid}`;
-        const isSeededExampleId = (id: string) =>
-          id.startsWith('proj-seven-vengeances') ||
-          id.startsWith('proj-starlight-archivist') ||
-          id.startsWith('proj-whispering-pines');
-
-        unsubProfile = subscribeToUserProfile(
-          uid,
-          loadedSettings,
-          (nextSettings) => {
-            if (isCancelled) return;
-            const isFirstSnapshot = !initialProfileSynced;
-            initialProfileSynced = true;
-            setSettings(nextSettings);
-            saveLocalSettings(nextSettings);
-            if (
-              nextSettings.themePreference &&
-              nextSettings.themePreference !== themePreferenceRef.current
-            ) {
-              // Avoid reverting an explicit local Light/Dark choice on the first stale 'system' snapshot
-              if (
-                isFirstSnapshot &&
-                nextSettings.themePreference === 'system' &&
-                (themePreferenceRef.current === 'light' || themePreferenceRef.current === 'dark')
-              ) {
-                return;
-              }
-              themePreferenceRef.current = nextSettings.themePreference;
-              setThemePreferenceState(nextSettings.themePreference);
-              localStorage.setItem(THEME_STORAGE_KEY, nextSettings.themePreference);
-            }
-          },
-          (err) => {
-            if (!isCancelled) setFirestoreFatalError(err);
-          }
-        );
-
-        unsubChapterContents = subscribeToUserChapterContents(
-          uid,
-          (serverContentsMap) => {
-            if (isCancelled) return;
-            persistedContentKeysRef.current = new Set(Object.keys(serverContentsMap));
-            setChapterContentsMap({
-              ...serverContentsMap,
-              ...inFlightChapterContentRef.current,
-            });
-            if (!chapterContentsLoaded) {
-              chapterContentsLoaded = true;
-              markInitialLoadIfReady();
-            }
-          },
-          (err) => {
-            if (!isCancelled) {
-              chapterContentsLoaded = true;
-              markInitialLoadIfReady();
-              console.error('Chapter contents subscription error:', err);
-            }
-          }
-        );
-
-        unsubProjects = subscribeToUserProjects(
-          uid,
-          (nextProjects) => {
-            if (isCancelled) return;
-            const serverIds = new Set(nextProjects.map((p) => p.id));
-            const stillPending: Project[] = [];
-            for (const [pendingId, pendingProj] of Object.entries(
-              pendingCreatedProjectsRef.current
-            )) {
-              if (serverIds.has(pendingId)) {
-                delete pendingCreatedProjectsRef.current[pendingId];
-              } else {
-                stillPending.push(pendingProj);
-              }
-            }
-            setRawProjects(
-              stillPending.length > 0 ? [...stillPending, ...nextProjects] : nextProjects
-            );
-            if (!projectsLoaded) {
-              projectsLoaded = true;
-              markInitialLoadIfReady();
-
-              // One-time cleanup: permanently remove any previously seeded example stories
-              if (!localStorage.getItem(removeExampleProjectsKey)) {
-                localStorage.setItem(removeExampleProjectsKey, 'done');
-                const seededExamples = nextProjects.filter(
-                  (p) => p.isExample === true || isSeededExampleId(p.id)
-                );
-
-                if (seededExamples.length > 0) {
-                  const deletedIds = new Set(seededExamples.map((p) => p.id));
-                  setActiveProjectId((curr) => {
-                    if (curr && deletedIds.has(curr)) {
-                      setActivePage('dashboard');
-                      return null;
-                    }
-                    return curr;
-                  });
-
-                  void (async () => {
-                    for (const ex of seededExamples) {
-                      try {
-                        await deleteProjectChapterContentsInFirestore(uid, ex.id);
-                        await deleteProjectInFirestore(ex.id);
-                      } catch (err) {
-                        console.error('Failed to remove example story:', err);
-                      }
-                    }
-                  })();
-                }
-              }
-            }
-          },
-          (err) => {
-            if (!isCancelled) {
-              setIsDataLoading(false);
-              setFirestoreFatalError(err);
-            }
-          }
-        );
-
-        let activitiesCleaned = false;
-        unsubActivities = subscribeToUserActivities(
-          uid,
-          (nextActivities) => {
-            if (isCancelled) return;
-            setActivities(nextActivities);
-            if (!activitiesCleaned) {
-              activitiesCleaned = true;
-              if (!localStorage.getItem(removeExampleActivitiesKey)) {
-                localStorage.setItem(removeExampleActivitiesKey, 'done');
-                const exampleActivities = nextActivities.filter((act) =>
-                  isSeededExampleId(act.projectId)
-                );
-                if (exampleActivities.length > 0) {
-                  void (async () => {
-                    for (const act of exampleActivities) {
-                      try {
-                        await deleteActivityInFirestore(act.id);
-                      } catch (err) {
-                        console.error('Failed to remove example story activity:', err);
-                      }
-                    }
-                  })();
-                }
-              }
-            }
-          },
-          (err) => {
-            if (!isCancelled) setFirestoreFatalError(err);
-          }
-        );
-      } catch (err) {
-        if (!isCancelled) {
-          setIsDataLoading(false);
-          setFirestoreFatalError(err instanceof Error ? err : new Error(String(err)));
-        }
-      }
-    }
-
-    bootstrapWorkspace();
-
-    return () => {
-      isCancelled = true;
-      unsubProjects?.();
-      unsubChapterContents?.();
-      unsubActivities?.();
-      unsubProfile?.();
-    };
-  }, [authReady, firebaseUser]);
-
-  // If the user keeps easywrite open across local midnight, record the new login day automatically
-  useEffect(() => {
-    if (!firebaseUser || isDataLoading) return;
-    const uid = firebaseUser.uid;
-    const marker = `${uid}:${todayKey}`;
-    if (recordedLoginKeyRef.current === marker) return;
-
-    const currentSettings = settingsRef.current;
-    const existingLoginDates = currentSettings.loginDates || [];
-    if (existingLoginDates.includes(todayKey)) {
-      recordedLoginKeyRef.current = marker;
-      return;
-    }
-
-    const nextLoginDates = appendDateKey(existingLoginDates, todayKey, MAX_TRACKED_DATES);
-    const nextBestLogin = computeSingleStreak(
-      nextLoginDates,
-      currentSettings.bestLoginStreak || 0,
-      todayKey
-    ).bestStreak;
-
-    recordedLoginKeyRef.current = marker;
-    const updated: UserSettings = {
-      ...currentSettings,
-      loginDates: nextLoginDates,
-      bestLoginStreak: nextBestLogin,
-    };
-    setSettings(updated);
-    saveLocalSettings(updated);
-
-    recordUserStreakInFirestore(uid, {
-      loginDates: nextLoginDates,
-      bestLoginStreak: nextBestLogin,
-    }).catch((err) => {
-      console.error('Failed to persist rollover login streak date:', err);
-    });
-  }, [firebaseUser, isDataLoading, todayKey]);
-
-  // Clean up any pending debounced word-log timers on unmount
-  useEffect(() => {
-    return () => {
+  const performSecureSignOut = useCallback(
+    async (reason: 'manual' | 'idle_timeout' | 'session_revoked') => {
       Object.values(draftWordLogQueueRef.current).forEach((entry) => {
         clearTimeout(entry.timer);
       });
       draftWordLogQueueRef.current = {};
+      recordedLoginKeyRef.current = null;
+      recordedWorkKeyRef.current = null;
+
+      if (reason !== 'session_revoked' && auth.currentUser) {
+        await logoutSecuritySessionApi(reason);
+      } else {
+        setActiveSecuritySessionId(null);
+      }
+
+      // Wipe sensitive cached manuscript data from browser storage on sign-out
+      clearLocalWorkspaceCache();
+      clearUserLocalFallbackProjects();
+
+      await signOutUser();
+      setActivePage('dashboard');
+      setActiveProjectId(null);
+      setActiveProjectTab('overview');
+      setSelectedCharacterId(null);
+      setSelectedChapterId(null);
+      setSecuritySession(null);
+      setSecurityOverview(null);
+
+      if (reason === 'idle_timeout') {
+        showToast(
+          languageRef.current === 'id'
+            ? 'Sesi ditutup otomatis karena tidak ada aktivitas untuk melindungi naskah Anda.'
+            : 'Signed out automatically after inactivity to protect your manuscripts.',
+          'warning'
+        );
+      } else if (reason === 'session_revoked') {
+        showToast(
+          languageRef.current === 'id'
+            ? 'Sesi ini telah dicabut dari perangkat lain. Silakan masuk kembali.'
+            : 'This session was revoked from another device. Please sign in again.',
+          'warning'
+        );
+      } else {
+        showToast(
+          languageRef.current === 'id' ? 'Berhasil keluar dengan aman' : 'Signed out safely',
+          'info'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const signOut = useCallback(async () => {
+    await performSecureSignOut('manual');
+  }, [performSecureSignOut]);
+
+  // Listen for server-side session revocation (401 session_revoked)
+  useEffect(() => {
+    setOnSessionRevokedHandler(() => {
+      void performSecureSignOut('session_revoked');
+    });
+    return () => setOnSessionRevokedHandler(null);
+  }, [performSecureSignOut]);
+
+  // Idle session auto-lock timer
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const timeoutMin =
+      typeof settings.idleTimeoutMinutes === 'number'
+        ? settings.idleTimeoutMinutes
+        : DEFAULT_IDLE_TIMEOUT_MINUTES;
+    if (timeoutMin <= 0) return;
+
+    const timeoutMs = timeoutMin * 60 * 1000;
+    let timer = window.setTimeout(() => {
+      void performSecureSignOut('idle_timeout');
+    }, timeoutMs);
+
+    const resetIdleTimer = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void performSecureSignOut('idle_timeout');
+      }, timeoutMs);
     };
+
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'wheel',
+      'touchstart',
+    ];
+    events.forEach((evt) => window.addEventListener(evt, resetIdleTimer, { passive: true }));
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach((evt) => window.removeEventListener(evt, resetIdleTimer));
+    };
+  }, [firebaseUser, settings.idleTimeoutMinutes, performSecureSignOut]);
+
+  const dismissRiskAlert = useCallback(() => {
+    setRiskAlertDismissed(true);
   }, []);
+
+  const revokeSession = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      const ok = await revokeSessionApi(sessionId);
+      if (ok) {
+        await refreshSecurityOverview();
+        showToast(
+          languageRef.current === 'id'
+            ? 'Sesi perangkat berhasil dicabut.'
+            : 'Device session revoked.',
+          'info'
+        );
+      }
+      return ok;
+    },
+    [refreshSecurityOverview, showToast]
+  );
+
+  const revokeOtherSessions = useCallback(async (): Promise<number> => {
+    const count = await revokeOtherSessionsApi();
+    await refreshSecurityOverview();
+    showToast(
+      languageRef.current === 'id'
+        ? `${count} sesi lain berhasil dikeluarkan.`
+        : `Signed out ${count} other active session${count === 1 ? '' : 's'}.`,
+      'success'
+    );
+    return count;
+  }, [refreshSecurityOverview, showToast]);
+
+  // =========================================================================
+  // Auth Bootstrap -> Register Secure Session & Load Workspace from Cloudflare D1
+  // =========================================================================
+
+  const reloadWorkspaceFromD1 = useCallback(async (user: User) => {
+    const ws = await fetchWorkspaceD1Api();
+    setDatabaseInfo(ws.database);
+
+    // Seamless one-time migration of any legacy browser-cached projects into Cloudflare D1
+    // when the user's D1 workspace is currently empty
+    let loadedProjects = sortProjectsByUpdated(ws.projects);
+    let loadedActivities = ws.activities;
+    let loadedSnapshots = ws.snapshots;
+
+    if (loadedProjects.length === 0) {
+      const legacyFallbackMap = getUserLocalFallbackProjects(user.uid);
+      const legacyProjects = Object.values(legacyFallbackMap);
+      if (legacyProjects.length > 0) {
+        const dedup = new Map<string, Project>();
+        legacyProjects.forEach((p) => {
+          if (p?.id) dedup.set(p.id, p);
+        });
+        const toMigrate = Array.from(dedup.values());
+        await importWorkspaceD1Api({
+          projects: toMigrate,
+          activities: [],
+          snapshots: [],
+          source: 'json_file',
+        });
+        const refreshed = await fetchWorkspaceD1Api();
+        loadedProjects = sortProjectsByUpdated(refreshed.projects);
+        loadedActivities = refreshed.activities;
+        loadedSnapshots = refreshed.snapshots;
+        clearUserLocalFallbackProjects(user.uid);
+      }
+    }
+
+    const mergedSettings: UserSettings = {
+      ...defaultUserSettings,
+      ...ws.settings,
+      authorName: ws.settings.authorName || user.displayName || defaultUserSettings.authorName,
+      penName: ws.settings.penName || user.displayName || defaultUserSettings.penName,
+      themePreference: ws.settings.themePreference || themePreferenceRef.current,
+      idleTimeoutMinutes:
+        typeof ws.settings.idleTimeoutMinutes === 'number'
+          ? ws.settings.idleTimeoutMinutes
+          : DEFAULT_IDLE_TIMEOUT_MINUTES,
+    };
+
+    projectsRef.current = loadedProjects;
+    activitiesRef.current = loadedActivities;
+    snapshotsRef.current = loadedSnapshots;
+    settingsRef.current = mergedSettings;
+
+    setProjects(loadedProjects);
+    setActivities(loadedActivities);
+    setSnapshots(loadedSnapshots);
+    setSettings(mergedSettings);
+    saveLocalSettings(mergedSettings);
+    setSaveStatus('saved');
+    setSaveError(null);
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+
+      if (!user) {
+        setProjects([]);
+        setActivities([]);
+        setSnapshots([]);
+        setSecuritySession(null);
+        setSecurityOverview(null);
+        setRiskAlertDismissed(false);
+        setActiveProjectId(null);
+        setSelectedCharacterId(null);
+        setSelectedChapterId(null);
+        setSaveStatus('idle');
+        setSaveError(null);
+        setIsDataLoading(false);
+        recordedLoginKeyRef.current = null;
+        recordedWorkKeyRef.current = null;
+        return;
+      }
+
+      setIsDataLoading(true);
+      setRiskAlertDismissed(false);
+
+      void (async () => {
+        try {
+          // 1. Register verified session & evaluate login risk in Cloudflare D1
+          const sessionInfo = await establishSecuritySessionApi();
+          if (sessionInfo) {
+            setSecuritySession(sessionInfo);
+            setDatabaseInfo(sessionInfo.database);
+          }
+
+          // 2. Load per-user workspace from Cloudflare D1
+          await reloadWorkspaceFromD1(user);
+
+          // 3. Load security overview (active sessions + audit log) in background
+          void refreshSecurityOverview();
+        } catch (err: any) {
+          console.error('Workspace bootstrap failed:', err);
+          setSaveStatus('error');
+          setSaveError(
+            err?.message ||
+              (languageRef.current === 'id'
+                ? 'Gagal memuat ruang kerja dari server.'
+                : 'Failed to load workspace from server.')
+          );
+          showToast(
+            languageRef.current === 'id'
+              ? 'Gagal memuat ruang kerja dari database. Silakan muat ulang.'
+              : 'Unable to load your workspace from database. Please refresh.',
+            'warning'
+          );
+        } finally {
+          setIsDataLoading(false);
+        }
+      })();
+    });
+
+    return () => unsub();
+  }, [reloadWorkspaceFromD1, refreshSecurityOverview, showToast]);
+
+  // Automatic Daily Login Streak Recording (persisted in Cloudflare D1)
+  useEffect(() => {
+    if (!firebaseUser || isDataLoading) return;
+    const uid = firebaseUser.uid;
+    const guardKey = `${uid}:${todayKey}`;
+    if (recordedLoginKeyRef.current === guardKey) return;
+
+    const currentSettings = settingsRef.current;
+    const existingDates = normalizeDateKeys(currentSettings.loginDates);
+    if (existingDates.includes(todayKey)) {
+      recordedLoginKeyRef.current = guardKey;
+      return;
+    }
+
+    recordedLoginKeyRef.current = guardKey;
+    const nextLoginDates = appendDateKey(existingDates, todayKey, MAX_TRACKED_DATES);
+    const nextLoginMetrics = computeSingleStreak(
+      nextLoginDates,
+      currentSettings.bestLoginStreak || 0,
+      todayKey
+    );
+
+    const updatedSettings: UserSettings = {
+      ...currentSettings,
+      loginDates: nextLoginDates,
+      bestLoginStreak: nextLoginMetrics.bestStreak,
+    };
+
+    settingsRef.current = updatedSettings;
+    setSettings(updatedSettings);
+    saveLocalSettings(updatedSettings);
+    void updateSettingsD1Api({
+      loginDates: nextLoginDates,
+      bestLoginStreak: nextLoginMetrics.bestStreak,
+    }).catch(() => {});
+  }, [firebaseUser, isDataLoading, todayKey]);
 
   const recordWorkingDay = useCallback(() => {
     if (!firebaseUser) return;
     const uid = firebaseUser.uid;
-    const dayKey = toLocalDateKey();
-    const marker = `${uid}:${dayKey}`;
-    if (recordedWorkKeyRef.current === marker) return;
+    const currentDay = toLocalDateKey();
+    const guardKey = `${uid}:${currentDay}`;
+    if (recordedWorkKeyRef.current === guardKey) return;
 
     const currentSettings = settingsRef.current;
-    const hasWork = (currentSettings.workingDates || []).includes(dayKey);
-    const hasLogin = (currentSettings.loginDates || []).includes(dayKey);
-    if (hasWork && hasLogin) {
-      recordedWorkKeyRef.current = marker;
+    const existingDates = normalizeDateKeys(currentSettings.workingDates);
+    if (existingDates.includes(currentDay)) {
+      recordedWorkKeyRef.current = guardKey;
       return;
     }
 
-    const nextWorkingDates = appendDateKey(currentSettings.workingDates, dayKey, MAX_TRACKED_DATES);
-    const nextLoginDates = appendDateKey(currentSettings.loginDates, dayKey, MAX_TRACKED_DATES);
-    const nextBestWorking = computeSingleStreak(
+    recordedWorkKeyRef.current = guardKey;
+    const nextWorkingDates = appendDateKey(existingDates, currentDay, MAX_TRACKED_DATES);
+    const nextWorkingMetrics = computeSingleStreak(
       nextWorkingDates,
       currentSettings.bestWorkingStreak || 0,
-      dayKey
-    ).bestStreak;
-    const nextBestLogin = computeSingleStreak(
-      nextLoginDates,
-      currentSettings.bestLoginStreak || 0,
-      dayKey
-    ).bestStreak;
+      currentDay
+    );
 
-    recordedWorkKeyRef.current = marker;
-    recordedLoginKeyRef.current = marker;
-
-    const updated: UserSettings = {
+    const updatedSettings: UserSettings = {
       ...currentSettings,
-      loginDates: nextLoginDates,
       workingDates: nextWorkingDates,
-      bestLoginStreak: nextBestLogin,
-      bestWorkingStreak: nextBestWorking,
+      bestWorkingStreak: nextWorkingMetrics.bestStreak,
     };
-    setSettings(updated);
-    saveLocalSettings(updated);
 
-    recordUserStreakInFirestore(uid, {
-      loginDates: nextLoginDates,
+    settingsRef.current = updatedSettings;
+    setSettings(updatedSettings);
+    saveLocalSettings(updatedSettings);
+    void updateSettingsD1Api({
       workingDates: nextWorkingDates,
-      bestLoginStreak: nextBestLogin,
-      bestWorkingStreak: nextBestWorking,
-    }).catch((err) => {
-      console.error('Failed to persist working streak date:', err);
-    });
+      bestWorkingStreak: nextWorkingMetrics.bestStreak,
+    }).catch(() => {});
   }, [firebaseUser]);
 
-  const streakOverview = useMemo(
+  const streakOverview = useMemo<StreakOverview>(
     () => computeStreakOverview(settings, activities, todayKey),
     [settings, activities, todayKey]
   );
 
+  // =========================================================================
+  // Auth Actions
+  // =========================================================================
+
   const signInWithGoogle = useCallback(async () => {
     await firebaseSignInWithGoogle();
   }, []);
-
-  const signOut = useCallback(async () => {
-    Object.values(draftWordLogQueueRef.current).forEach((entry) => {
-      clearTimeout(entry.timer);
-    });
-    draftWordLogQueueRef.current = {};
-    pendingCreatedProjectsRef.current = {};
-    recordedLoginKeyRef.current = null;
-    recordedWorkKeyRef.current = null;
-    await signOutUser();
-    setActivePage('dashboard');
-    setActiveProjectId(null);
-    setActiveProjectTab('overview');
-    setSelectedCharacterId(null);
-    setSelectedChapterId(null);
-    showToast(
-      languageRef.current === 'id' ? 'Berhasil keluar dengan aman' : 'Signed out safely',
-      'info'
-    );
-  }, [showToast]);
 
   const setThemePreference = useCallback(
     (pref: ThemePreference) => {
@@ -884,13 +880,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const nextResolved: ResolvedTheme = pref === 'system' ? systemTheme : pref;
       const updated = { ...settingsRef.current, theme: nextResolved, themePreference: pref };
+      settingsRef.current = updated;
       setSettings(updated);
       saveLocalSettings(updated);
 
       if (firebaseUser) {
-        updateUserProfileInFirestore(firebaseUser.uid, { themePreference: pref }).catch((err) => {
-          console.error('Failed to persist theme preference:', err);
-        });
+        void updateSettingsD1Api({ theme: nextResolved, themePreference: pref }).catch(() => {});
       }
     },
     [firebaseUser, systemTheme]
@@ -901,7 +896,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setThemePreference(next);
   }, [resolvedTheme, setThemePreference]);
 
-  // Image Uploader & Deleter
+  // Image Uploader & Deleter (ImageKit via /server.ts + D1 ownership tracking)
   const uploadImage = useCallback(
     async (params: {
       file: File;
@@ -932,7 +927,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return result;
       } catch (err: any) {
         showToast(
-          err.message || (languageRef.current === 'id' ? 'Gagal mengunggah gambar' : 'Image upload failed'),
+          err.message ||
+            (languageRef.current === 'id' ? 'Gagal mengunggah gambar' : 'Image upload failed'),
           'warning'
         );
         throw err;
@@ -963,21 +959,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
   const latestActivity = activities[0] || null;
 
-  // Helper to record an activity in Firestore
   const recordActivity = useCallback(
     async (act: Activity) => {
       if (!firebaseUser) return;
+      const nextActivities = [act, ...activitiesRef.current].slice(0, MAX_ACTIVITIES);
+      activitiesRef.current = nextActivities;
+      setActivities(nextActivities);
       try {
-        await createActivityInFirestore(act, firebaseUser.uid);
+        await createActivityD1Api(act);
       } catch (err) {
-        console.error('Failed to record activity:', err);
+        console.error('Failed to persist activity to D1:', err);
       }
     },
     [firebaseUser]
   );
 
   // =========================================================================
-  // Project Mutations (Firestore Single Source of Truth)
+  // Project Mutations (Cloudflare D1 Primary Database)
   // =========================================================================
 
   const createProject = useCallback(
@@ -994,6 +992,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const template = data.template || 'Novel';
       const components = getDefaultComponentsForTemplate(template);
       const uniqueId = generateStableId(`proj-${firebaseUser.uid.slice(0, 6)}`);
+      const nowIso = new Date().toISOString();
 
       const newProject: Project = {
         id: uniqueId,
@@ -1025,8 +1024,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notes: [],
         plotOutline: data.plotOutline || '',
         plotPoints: data.plotPoints || [],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
 
       const recalculated = recalculateProjectProgress(newProject);
@@ -1034,37 +1033,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSaveError(null);
 
       try {
-        const saved = await createProjectInFirestore(recalculated, firebaseUser.uid);
-        pendingCreatedProjectsRef.current[saved.id] = saved;
-        setRawProjects((prev) => {
-          if (prev.some((p) => p.id === saved.id)) return prev;
-          return [saved, ...prev];
+        const saved = await createProjectD1Api(recalculated);
+        const nextProjects = [saved, ...projectsRef.current.filter((p) => p.id !== saved.id)];
+        projectsRef.current = nextProjects;
+        setProjects(nextProjects);
+
+        await recordActivity({
+          id: generateStableId('act'),
+          projectId: saved.id,
+          projectName: saved.title,
+          timestamp: nowIso,
+          action: `Created new project "${saved.title}"`,
+          objectType: 'project',
+          objectTitle: saved.title,
+          wordsAdded: 0,
+          progressDelta: 0,
+          details: `Project started with template ${saved.template}`,
         });
 
-        try {
-          await recordActivity({
-            id: generateStableId('act'),
-            projectId: saved.id,
-            projectName: saved.title,
-            timestamp: new Date().toISOString(),
-            action: `Created new project "${saved.title}"`,
-            objectType: 'project',
-            objectTitle: saved.title,
-            wordsAdded: 0,
-            progressDelta: 0,
-            details: `Project started with template ${saved.template}`,
-          });
-        } catch (activityErr) {
-          console.error('Non-fatal activity error after project creation:', activityErr);
-        }
-
-        try {
-          recordWorkingDay();
-        } catch (streakErr) {
-          console.error('Non-fatal streak error after project creation:', streakErr);
-        }
+        recordWorkingDay();
 
         setSaveStatus('saved');
+        setSaveError(null);
         setActiveProjectTab('overview');
         setSelectedCharacterId(null);
         setSelectedChapterId(null);
@@ -1072,18 +1062,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActivePage('project-detail');
         showToast(
           languageRef.current === 'id'
-            ? `Proyek "${saved.title}" berhasil disimpan ke Firebase`
-            : `Project "${saved.title}" saved to Firebase`,
+            ? `Proyek "${saved.title}" berhasil disimpan.`
+            : `Project "${saved.title}" saved.`,
           'success'
         );
         return saved;
       } catch (err: any) {
         setSaveStatus('error');
-        setSaveError(
-          languageRef.current === 'id'
-            ? 'Gagal menyimpan proyek. Perubahan Anda belum hilang.'
-            : 'Unable to save project. Your changes have not been lost.'
-        );
+        const msg =
+          err?.message ||
+          (languageRef.current === 'id'
+            ? 'Gagal menyimpan proyek ke database.'
+            : 'Unable to save project to database.');
+        setSaveError(msg);
+        showToast(msg, 'warning');
         throw err;
       }
     },
@@ -1101,112 +1093,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) => {
       if (!firebaseUser) return;
 
-      const uid = firebaseUser.uid;
-      const recalculated = recalculateProjectProgress(project);
+      const recalculated: Project = {
+        ...recalculateProjectProgress(project),
+        updatedAt: new Date().toISOString(),
+      };
+
       const nextSeq = (saveSeqRef.current[recalculated.id] || 0) + 1;
       saveSeqRef.current[recalculated.id] = nextSeq;
 
-      const dirtySet = new Set(options?.dirtyChapterIds || []);
-      const chaptersToPersist = (recalculated.chapters || []).filter((ch) => {
-        const key = makeChapterContentKey(recalculated.id, ch.id);
-        const hasBody =
-          (typeof ch.content === 'string' && ch.content.length > 0) ||
-          (typeof ch.contentHtml === 'string' && ch.contentHtml.length > 0);
-        if (dirtySet.has(ch.id)) return true;
-        if (options?.syncAllChapterContents && hasBody) return true;
-        // Transparently migrate any legacy inline chapter prose into /chapterContents
-        // BEFORE /projects/{projectId} strips inline bodies.
-        if (hasBody && !persistedContentKeysRef.current.has(key)) return true;
-        return false;
-      });
+      const exists = projectsRef.current.some((p) => p.id === recalculated.id);
+      const nextProjects = exists
+        ? projectsRef.current.map((p) => (p.id === recalculated.id ? recalculated : p))
+        : [recalculated, ...projectsRef.current];
 
-      const optimisticChapterRecords: Record<string, ChapterContentRecord> = {};
-      const chapterSeqSnapshot: Record<string, number> = {};
-      const nowIso = new Date().toISOString();
-
-      for (const ch of chaptersToPersist) {
-        const key = makeChapterContentKey(recalculated.id, ch.id);
-        const chSeq = (chapterSaveSeqRef.current[key] || 0) + 1;
-        chapterSaveSeqRef.current[key] = chSeq;
-        chapterSeqSnapshot[key] = chSeq;
-
-        const rec: ChapterContentRecord = {
-          id: getChapterContentDocId(recalculated.id, ch.id),
-          projectId: recalculated.id,
-          chapterId: ch.id,
-          content: ch.content ?? '',
-          contentHtml: ch.contentHtml ?? '',
-          formatting: ch.formatting,
-          wordCount: ch.wordCount ?? 0,
-          updatedAt: nowIso,
-        };
-        optimisticChapterRecords[key] = rec;
-        inFlightChapterContentRef.current[key] = rec;
-      }
-
-      // Optimistic UI update
-      if (chaptersToPersist.length > 0) {
-        setChapterContentsMap((prev) => ({ ...prev, ...optimisticChapterRecords }));
-      }
-      setRawProjects((prev) =>
-        prev.map((p) => (p.id === recalculated.id ? recalculated : p))
-      );
+      projectsRef.current = nextProjects;
+      setProjects(nextProjects);
       setSaveStatus('saving');
       setSaveError(null);
 
       try {
-        // Persist dedicated per-chapter content docs FIRST so legacy inline drafts
-        // are safely stored before the parent project doc strips inline chapter prose.
-        if (chaptersToPersist.length > 0) {
-          await upsertProjectChapterContentsInFirestore(
-            uid,
-            recalculated.id,
-            chaptersToPersist,
-            persistedContentKeysRef.current
-          );
-
-          for (const ch of chaptersToPersist) {
-            const key = makeChapterContentKey(recalculated.id, ch.id);
-            persistedContentKeysRef.current.add(key);
-            if (chapterSaveSeqRef.current[key] === chapterSeqSnapshot[key]) {
-              delete inFlightChapterContentRef.current[key];
-            }
-          }
-        }
-
-        await updateProjectInFirestore(recalculated);
+        await updateProjectD1Api(recalculated);
         if (!options?.skipWorkStreak) {
           recordWorkingDay();
         }
         if (saveSeqRef.current[recalculated.id] === nextSeq) {
-          lastFailedSaveRef.current = null;
+          lastFailedProjectRef.current = null;
           setSaveStatus('saved');
+          setSaveError(null);
         }
-      } catch (err) {
-        for (const ch of chaptersToPersist) {
-          const key = makeChapterContentKey(recalculated.id, ch.id);
-          if (chapterSaveSeqRef.current[key] === chapterSeqSnapshot[key]) {
-            delete inFlightChapterContentRef.current[key];
-          }
-        }
+      } catch (err: any) {
         if (saveSeqRef.current[recalculated.id] === nextSeq) {
-          lastFailedSaveRef.current = {
-            project: recalculated,
-            dirtyChapterIds: chaptersToPersist.map((c) => c.id),
-            syncAllChapterContents: options?.syncAllChapterContents,
-          };
+          lastFailedProjectRef.current = recalculated;
           setSaveStatus('error');
-          setSaveError(
-            languageRef.current === 'id'
-              ? 'Gagal menyimpan perubahan. Klik Coba Lagi untuk menyinkronkan.'
-              : 'Unable to save changes. Click Retry to sync.'
-          );
-          showToast(
-            languageRef.current === 'id'
-              ? 'Gagal menyimpan perubahan ke Firebase.'
-              : 'Unable to save changes to Firebase.',
-            'warning'
-          );
+          const msg =
+            err?.message ||
+            (languageRef.current === 'id'
+              ? 'Gagal menyimpan perubahan. Klik Coba Lagi.'
+              : 'Unable to save changes. Click Retry.');
+          setSaveError(msg);
+          showToast(msg, 'warning');
         }
         throw err;
       }
@@ -1215,9 +1140,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const retryLastSave = useCallback(async () => {
-    if (lastFailedSaveRef.current) {
-      const { project, dirtyChapterIds, syncAllChapterContents } = lastFailedSaveRef.current;
-      await updateProject(project, { dirtyChapterIds, syncAllChapterContents });
+    if (lastFailedProjectRef.current) {
+      await updateProject(lastFailedProjectRef.current);
     }
   }, [updateProject]);
 
@@ -1226,30 +1150,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!firebaseUser) return;
       const target = projectsRef.current.find((p) => p.id === id);
 
+      const nextProjects = projectsRef.current.filter((p) => p.id !== id);
+      const nextSnapshots = snapshotsRef.current.filter((s) => s.projectId !== id);
+      projectsRef.current = nextProjects;
+      snapshotsRef.current = nextSnapshots;
+      setProjects(nextProjects);
+      setSnapshots(nextSnapshots);
+
+      if (activeProjectId === id) {
+        setActiveProjectId(null);
+        setActiveProjectTab('overview');
+        setSelectedCharacterId(null);
+        setSelectedChapterId(null);
+        setActivePage('projects');
+      }
+
       setSaveStatus('saving');
       try {
-        await deleteProjectChapterContentsInFirestore(firebaseUser.uid, id);
-        await deleteProjectInFirestore(id);
-        setRawProjects((prev) => prev.filter((p) => p.id !== id));
-        setChapterContentsMap((prev) => {
-          const next = { ...prev };
-          for (const key of Object.keys(next)) {
-            if (next[key].projectId === id) {
-              delete next[key];
-              persistedContentKeysRef.current.delete(key);
-              delete inFlightChapterContentRef.current[key];
-            }
-          }
-          return next;
-        });
-        delete pendingCreatedProjectsRef.current[id];
-        if (activeProjectId === id) {
-          setActiveProjectId(null);
-          setActiveProjectTab('overview');
-          setSelectedCharacterId(null);
-          setSelectedChapterId(null);
-          setActivePage('projects');
-        }
+        await deleteProjectD1Api(id);
         setSaveStatus('saved');
         showToast(
           languageRef.current === 'id'
@@ -1277,6 +1195,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const copyId = generateStableId(`proj-${firebaseUser.uid.slice(0, 6)}`);
       const cloned: Project = JSON.parse(JSON.stringify(source));
+      const nowIso = new Date().toISOString();
       const duplicated: Project = recalculateProjectProgress({
         ...cloned,
         id: copyId,
@@ -1284,36 +1203,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         chapters: (cloned.chapters || []).map((ch) => ({ ...ch, projectId: copyId })),
         isFavorite: false,
         isExample: false,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       });
 
-      // Create parent project doc first so /chapterContents referential rules pass
-      const saved = await createProjectInFirestore(duplicated, firebaseUser.uid);
-      const chaptersWithBodies = (duplicated.chapters || []).filter(
-        (ch) =>
-          (typeof ch.content === 'string' && ch.content.length > 0) ||
-          (typeof ch.contentHtml === 'string' && ch.contentHtml.length > 0)
-      );
-      if (chaptersWithBodies.length > 0) {
-        const savedContents = await upsertProjectChapterContentsInFirestore(
-          firebaseUser.uid,
-          saved.id,
-          chaptersWithBodies
-        );
-        const mapPatch: Record<string, ChapterContentRecord> = {};
-        for (const rec of savedContents) {
-          const key = makeChapterContentKey(rec.projectId, rec.chapterId);
-          persistedContentKeysRef.current.add(key);
-          mapPatch[key] = rec;
-        }
-        setChapterContentsMap((prev) => ({ ...prev, ...mapPatch }));
-      }
+      const saved = await createProjectD1Api(duplicated);
+      const nextProjects = [saved, ...projectsRef.current];
+      projectsRef.current = nextProjects;
+      setProjects(nextProjects);
+
       await recordActivity({
         id: generateStableId('act'),
         projectId: saved.id,
         projectName: saved.title,
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
         action: `Duplicated project "${source.title}"`,
         objectType: 'project',
         objectTitle: saved.title,
@@ -1403,19 +1306,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (proj.currentWordCount || 0) + newChapter.wordCount
       );
 
-      const updatedProj = {
+      const recomputed = recalculateProjectProgress({
         ...proj,
         chapters: nextChapters,
         currentWordCount: nextProjectWords,
-      };
-
-      const recomputed = recalculateProjectProgress(updatedProj);
-      const hasInitialBody =
-        Boolean(newChapter.content && newChapter.content.length > 0) ||
-        Boolean(newChapter.contentHtml && newChapter.contentHtml.length > 0);
-      await updateProject(recomputed, {
-        dirtyChapterIds: hasInitialBody ? [newChapter.id] : undefined,
       });
+      await updateProject(recomputed);
 
       await recordActivity({
         id: generateStableId('act'),
@@ -1480,22 +1376,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         Math.max(0, (proj.currentWordCount || 0) + wordDelta)
       );
 
-      const updatedProj = {
+      const recomputed = recalculateProjectProgress({
         ...proj,
         chapters: updatedChapters,
         currentWordCount: nextProjectWords,
-      };
-      const recomputed = recalculateProjectProgress(updatedProj);
-      const hasBodyUpdate =
-        updates.content !== undefined ||
-        updates.contentHtml !== undefined ||
-        updates.formatting !== undefined;
-      await updateProject(recomputed, {
-        dirtyChapterIds: hasBodyUpdate ? [chapterId] : undefined,
       });
+      await updateProject(recomputed);
 
       const targetCh = updatedChapters.find((c) => c.id === chapterId);
-      const progressDelta = Number((recomputed.overallCompleteness - proj.overallCompleteness).toFixed(1));
+      const progressDelta = Number(
+        (recomputed.overallCompleteness - proj.overallCompleteness).toFixed(1)
+      );
 
       if (updates.status === 'Draft complete' || updates.status === 'Final') {
         await recordActivity({
@@ -1510,7 +1401,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           progressDelta,
         });
       } else if (wordDelta > 0 && targetCh) {
-        // Coalesce rapid auto-saves during drafting into a clean writing session log entry
         const queueKey = `${projectId}:${chapterId}`;
         const existingQueued = draftWordLogQueueRef.current[queueKey];
         if (existingQueued) {
@@ -1535,7 +1425,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             wordsAdded: entry.wordsAdded,
             progressDelta: entry.progressDelta,
           });
-        }, 5000);
+        }, 15000);
 
         draftWordLogQueueRef.current[queueKey] = {
           projectId,
@@ -1553,6 +1443,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteChapter = useCallback(
     async (projectId: string, chapterId: string) => {
+      if (!firebaseUser) return;
       const proj = projectsRef.current.find((p) => p.id === projectId);
       if (!proj) return;
 
@@ -1582,30 +1473,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         plotPoints: cleanedPlotPoints,
         currentWordCount: nextProjectWords,
       });
+
+      const removedSnapshots = snapshotsRef.current.filter(
+        (s) => s.projectId === projectId && s.chapterId === chapterId
+      );
+      const nextSnapshots = snapshotsRef.current.filter(
+        (s) => !(s.projectId === projectId && s.chapterId === chapterId)
+      );
+      snapshotsRef.current = nextSnapshots;
+      setSnapshots(nextSnapshots);
+
       await updateProject(recomputed);
-      const contentKey = makeChapterContentKey(projectId, chapterId);
-      persistedContentKeysRef.current.delete(contentKey);
-      delete inFlightChapterContentRef.current[contentKey];
-      setChapterContentsMap((prev) => {
-        if (!(contentKey in prev)) return prev;
-        const next = { ...prev };
-        delete next[contentKey];
-        return next;
-      });
-      deleteChapterContentInFirestore(projectId, chapterId).catch((err) => {
-        console.warn('Best-effort chapter content cleanup failed:', err);
+      removedSnapshots.forEach((s) => {
+        void deleteSnapshotD1Api(s.id).catch(() => {});
       });
       showToast(
         languageRef.current === 'id' ? 'Bab telah dihapus' : 'Chapter deleted',
         'info'
       );
     },
-    [updateProject, showToast]
+    [firebaseUser, updateProject, showToast]
   );
 
   // =========================================================================
-  // Chapter Version History Mutations
+  // Chapter Version History Mutations (Cloudflare D1)
   // =========================================================================
+
+  const getChapterSnapshots = useCallback(
+    (projectId: string, chapterId: string): ChapterSnapshot[] => {
+      return snapshotsRef.current
+        .filter((s) => s.projectId === projectId && s.chapterId === chapterId)
+        .sort(
+          (a, b) => parseIsoMs(b.savedAt || b.createdAt) - parseIsoMs(a.savedAt || a.createdAt)
+        );
+    },
+    []
+  );
 
   const createChapterSnapshot = useCallback(
     async (
@@ -1673,13 +1576,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       try {
-        const saved = await createChapterSnapshotInFirestore(snapshot, firebaseUser.uid);
+        const saved = await createSnapshotD1Api(snapshot);
+        const others = snapshotsRef.current.filter(
+          (s) => !(s.projectId === projectId && s.chapterId === chapterId)
+        );
+        const forChapter = [
+          saved,
+          ...snapshotsRef.current.filter(
+            (s) => s.projectId === projectId && s.chapterId === chapterId && s.id !== saved.id
+          ),
+        ].slice(0, MAX_SNAPSHOTS_PER_CHAPTER);
+
+        const nextSnapshots = [...forChapter, ...others];
+        snapshotsRef.current = nextSnapshots;
+        setSnapshots(nextSnapshots);
+
         if (!options?.silent && source === 'manual') {
           showToast(translate(languageRef.current, 'history.snapshotSavedToast'), 'success');
         }
         return saved;
       } catch (err) {
-        console.error('Failed to save chapter snapshot:', err);
+        console.error('Failed to save chapter snapshot to D1:', err);
         if (!options?.silent) {
           showToast(
             languageRef.current === 'id'
@@ -1712,7 +1629,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? ch.contentHtml
           : plainTextToRichHtml(currentContent);
 
-      // Automatically back up the current live draft before overwriting it
       if (currentContent.trim().length > 0 && currentContent !== snapshot.content) {
         await createChapterSnapshot(projectId, chapterId, {
           source: 'restore-backup',
@@ -1750,17 +1666,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteChapterSnapshot = useCallback(
     async (snapshotId: string): Promise<void> => {
       if (!firebaseUser) return;
+      const nextSnapshots = snapshotsRef.current.filter((s) => s.id !== snapshotId);
+      snapshotsRef.current = nextSnapshots;
+      setSnapshots(nextSnapshots);
       try {
-        await deleteChapterSnapshotInFirestore(snapshotId);
+        await deleteSnapshotD1Api(snapshotId);
         showToast(translate(languageRef.current, 'history.snapshotDeletedToast'), 'info');
       } catch (err) {
-        console.error('Failed to delete chapter snapshot:', err);
-        showToast(
-          languageRef.current === 'id'
-            ? 'Gagal menghapus snapshot versi bab.'
-            : 'Failed to delete chapter snapshot.',
-          'warning'
-        );
+        console.error('Failed to delete snapshot from D1:', err);
       }
     },
     [firebaseUser, showToast]
@@ -1806,8 +1719,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatedAt: new Date().toISOString(),
       };
 
-      const updatedProj = { ...proj, characters: [...(proj.characters || []), newChar] };
-      const recomputed = recalculateProjectProgress(updatedProj);
+      const recomputed = recalculateProjectProgress({
+        ...proj,
+        characters: [...(proj.characters || []), newChar],
+      });
       await updateProject(recomputed);
 
       await recordActivity({
@@ -1886,11 +1801,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatedAt: new Date().toISOString(),
       };
 
-      const updatedProj = {
+      const recomputed = recalculateProjectProgress({
         ...proj,
         worldbuilding: [...(proj.worldbuilding || []), newEntry],
-      };
-      const recomputed = recalculateProjectProgress(updatedProj);
+      });
       await updateProject(recomputed);
       showToast(
         languageRef.current === 'id'
@@ -1949,8 +1863,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatedAt: new Date().toISOString(),
       };
 
-      const updatedProj = { ...proj, notes: [newNote, ...(proj.notes || [])] };
-      const recomputed = recalculateProjectProgress(updatedProj);
+      const recomputed = recalculateProjectProgress({
+        ...proj,
+        notes: [newNote, ...(proj.notes || [])],
+      });
       await updateProject(recomputed);
       showToast(
         languageRef.current === 'id' ? 'Catatan berhasil ditambahkan' : 'Note added',
@@ -2158,7 +2074,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? {
               ...bp,
               linkedChapterId: newChapter.id,
-              status: bp.status === 'Idea' || bp.status === 'Planned' ? ('Linked' as const) : bp.status,
+              status:
+                bp.status === 'Idea' || bp.status === 'Planned' ? ('Linked' as const) : bp.status,
               updatedAt: new Date().toISOString(),
             }
           : bp
@@ -2304,7 +2221,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       await updateProject(recomputed);
 
       const progressDelta = recomputed.overallCompleteness - proj.overallCompleteness;
-
       const canonicalAction = localizeActivityAction('en', result.summary);
       const canonicalDetails = localizeActivityDetails('en', result.changesDescription.join('; '));
 
@@ -2347,53 +2263,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (act.undoData?.previousProject) {
         const rawPrev = act.undoData.previousProject as Project;
-        const liveProj = projectsRef.current.find((p) => p.id === rawPrev.id);
-        const liveChapterMap = new Map(
-          (liveProj?.chapters || []).map((ch) => [ch.id, ch])
-        );
-        // Re-hydrate chapter prose from dedicated chapterContents cache (or live project)
-        // because activity undoData stores lightweight chapter metadata.
-        const hydratedChapters = (rawPrev.chapters || []).map((ch) => {
-          const hasInline =
-            (typeof ch.content === 'string' && ch.content.length > 0) ||
-            (typeof ch.contentHtml === 'string' && ch.contentHtml.length > 0);
-          if (hasInline) return ch;
-          const ext = chapterContentsMapRef.current[makeChapterContentKey(rawPrev.id, ch.id)];
-          if (ext) {
-            return {
-              ...ch,
-              content: ext.content,
-              contentHtml: ext.contentHtml ?? '',
-              formatting: ext.formatting ?? ch.formatting,
-            };
-          }
-          const liveCh = liveChapterMap.get(ch.id);
-          if (liveCh) {
-            return {
-              ...ch,
-              content: liveCh.content ?? '',
-              contentHtml: liveCh.contentHtml ?? '',
-              formatting: liveCh.formatting ?? ch.formatting,
-            };
-          }
-          return ch;
-        });
-
-        const restored = recalculateProjectProgress({
-          ...rawPrev,
-          chapters: hydratedChapters,
-        });
-        await updateProject(restored, {
-          skipWorkStreak: true,
-          syncAllChapterContents: true,
-        });
+        const restored = recalculateProjectProgress(rawPrev);
+        await updateProject(restored, { skipWorkStreak: true });
       }
 
-      await deleteActivityInFirestore(activityId);
+      const nextActivities = activitiesRef.current.filter((a) => a.id !== activityId);
+      activitiesRef.current = nextActivities;
+      setActivities(nextActivities);
+      await deleteActivityD1Api(activityId).catch(() => {});
       setLastUndoneActivity(act);
+
       const localizedAct = localizeActivityAction(languageRef.current, act.action);
       showToast(
-        languageRef.current === 'id' ? `Dibatalkan: "${localizedAct}"` : `Reverted: "${localizedAct}"`,
+        languageRef.current === 'id'
+          ? `Dibatalkan: "${localizedAct}"`
+          : `Reverted: "${localizedAct}"`,
         'info'
       );
     },
@@ -2401,30 +2285,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   // =========================================================================
-  // User Settings & Backup Export / Import
+  // User Settings & Local JSON Backup Export / Import / Reset
   // =========================================================================
 
   const updateSettings = useCallback(
     async (newSettings: Partial<UserSettings>) => {
       const updated = { ...settingsRef.current, ...newSettings };
+      settingsRef.current = updated;
       setSettings(updated);
       saveLocalSettings(updated);
 
       if (firebaseUser) {
         try {
-          await updateUserProfileInFirestore(firebaseUser.uid, newSettings);
+          await updateSettingsD1Api(newSettings);
           showToast(
             languageRef.current === 'id'
-              ? 'Preferensi berhasil disimpan ke Firebase'
-              : 'Preferences saved to Firebase',
+              ? 'Preferensi berhasil disimpan.'
+              : 'Preferences saved.',
             'info'
           );
         } catch (err) {
-          console.error('Failed to update preferences:', err);
+          console.error('Failed to save settings to D1:', err);
           showToast(
             languageRef.current === 'id'
-              ? 'Gagal menyinkronkan preferensi'
-              : 'Failed to sync preferences',
+              ? 'Gagal menyimpan preferensi ke server.'
+              : 'Failed to save preferences to server.',
             'warning'
           );
         }
@@ -2436,104 +2321,126 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const exportWorkspaceData = useCallback(() => {
     const data = {
       app: 'easywrite',
-      version: '2.0.0',
+      version: '2.1.0',
       exportedAt: new Date().toISOString(),
       data: {
         projects: projectsRef.current,
         activities: activitiesRef.current,
+        snapshots: snapshotsRef.current,
         settings: settingsRef.current,
       },
     };
+    if (firebaseUser) {
+      void recordSecurityAuditApi('backup_json_exported', {
+        projectCount: projectsRef.current.length,
+        snapshotCount: snapshotsRef.current.length,
+      }).then(() => refreshSecurityOverview());
+    }
     return JSON.stringify(data, null, 2);
-  }, []);
+  }, [firebaseUser, refreshSecurityOverview]);
 
   const importWorkspaceData = useCallback(
     async (jsonString: string): Promise<boolean> => {
       if (!firebaseUser) return false;
       try {
         const parsed = JSON.parse(jsonString);
-        if (!parsed.data || !Array.isArray(parsed.data.projects)) {
-          return false;
-        }
+        const rawProjects = Array.isArray(parsed?.data?.projects)
+          ? (parsed.data.projects as Project[])
+          : Array.isArray(parsed?.projects)
+          ? (parsed.projects as Project[])
+          : null;
+        if (!rawProjects) return false;
 
-        const existingIds = new Set(projectsRef.current.map((p) => p.id));
-        const uidPrefix = firebaseUser.uid.slice(0, 6);
+        const rawSnapshots = Array.isArray(parsed?.data?.snapshots)
+          ? (parsed.data.snapshots as ChapterSnapshot[])
+          : Array.isArray(parsed?.snapshots)
+          ? (parsed.snapshots as ChapterSnapshot[])
+          : [];
+        const rawActivities = Array.isArray(parsed?.data?.activities)
+          ? (parsed.data.activities as Activity[])
+          : Array.isArray(parsed?.activities)
+          ? (parsed.activities as Activity[])
+          : [];
+        const rawSettings = parsed?.data?.settings || parsed?.settings || undefined;
 
-        for (const rawProj of parsed.data.projects as Project[]) {
-          const recomputed = recalculateProjectProgress(rawProj);
-          if (existingIds.has(recomputed.id)) {
-            const chaptersWithBodies = (recomputed.chapters || []).filter(
-              (ch) =>
-                (typeof ch.content === 'string' && ch.content.length > 0) ||
-                (typeof ch.contentHtml === 'string' && ch.contentHtml.length > 0)
-            );
-            if (chaptersWithBodies.length > 0) {
-              const savedContents = await upsertProjectChapterContentsInFirestore(
-                firebaseUser.uid,
-                recomputed.id,
-                chaptersWithBodies,
-                persistedContentKeysRef.current
-              );
-              const mapPatch: Record<string, ChapterContentRecord> = {};
-              for (const rec of savedContents) {
-                const key = makeChapterContentKey(rec.projectId, rec.chapterId);
-                persistedContentKeysRef.current.add(key);
-                mapPatch[key] = rec;
-              }
-              setChapterContentsMap((prev) => ({ ...prev, ...mapPatch }));
-            }
-            await updateProjectInFirestore(recomputed);
-          } else {
-            const safeId = generateStableId(`proj-${uidPrefix}`);
-            const normalizedChapters = (recomputed.chapters || []).map((ch) => ({
-              ...ch,
-              projectId: safeId,
-            }));
-            const projectToCreate: Project = {
-              ...recomputed,
-              id: safeId,
-              chapters: normalizedChapters,
-            };
-            const saved = await createProjectInFirestore(projectToCreate, firebaseUser.uid);
-            const chaptersWithBodies = normalizedChapters.filter(
-              (ch) =>
-                (typeof ch.content === 'string' && ch.content.length > 0) ||
-                (typeof ch.contentHtml === 'string' && ch.contentHtml.length > 0)
-            );
-            if (chaptersWithBodies.length > 0) {
-              const savedContents = await upsertProjectChapterContentsInFirestore(
-                firebaseUser.uid,
-                saved.id,
-                chaptersWithBodies
-              );
-              const mapPatch: Record<string, ChapterContentRecord> = {};
-              for (const rec of savedContents) {
-                const key = makeChapterContentKey(rec.projectId, rec.chapterId);
-                persistedContentKeysRef.current.add(key);
-                mapPatch[key] = rec;
-              }
-              setChapterContentsMap((prev) => ({ ...prev, ...mapPatch }));
-            }
-          }
-        }
+        const ok = await importWorkspaceD1Api({
+          projects: rawProjects,
+          activities: rawActivities,
+          snapshots: rawSnapshots,
+          settings: rawSettings,
+          source: 'json_file',
+        });
+        if (!ok) return false;
 
-        if (parsed.data.settings) {
-          await updateSettings(parsed.data.settings);
-        }
-
+        await reloadWorkspaceFromD1(firebaseUser);
+        void refreshSecurityOverview();
         return true;
       } catch (err) {
         console.error('Workspace import failed:', err);
         return false;
       }
     },
-    [firebaseUser, updateSettings]
+    [firebaseUser, reloadWorkspaceFromD1, refreshSecurityOverview]
   );
 
-  // Re-throw fatal Firestore errors after all hooks so ErrorBoundary handles them cleanly
-  if (firestoreFatalError) {
-    throw firestoreFatalError;
-  }
+  // Called ONLY after user confirms destructive Reset ConfirmModal in GlobalSettingsView
+  const resetWorkspaceData = useCallback(async (): Promise<boolean> => {
+    Object.values(draftWordLogQueueRef.current).forEach((entry) => {
+      clearTimeout(entry.timer);
+    });
+    draftWordLogQueueRef.current = {};
+    recordedLoginKeyRef.current = null;
+    recordedWorkKeyRef.current = null;
+
+    const resetSettings: UserSettings = {
+      ...defaultUserSettings,
+      authorName: firebaseUser?.displayName || defaultUserSettings.authorName,
+      penName: firebaseUser?.displayName || defaultUserSettings.penName,
+      theme: resolvedTheme,
+      themePreference: themePreferenceRef.current,
+      loginDates: [],
+      workingDates: [],
+      bestLoginStreak: 0,
+      bestWorkingStreak: 0,
+      idleTimeoutMinutes:
+        typeof settingsRef.current.idleTimeoutMinutes === 'number'
+          ? settingsRef.current.idleTimeoutMinutes
+          : DEFAULT_IDLE_TIMEOUT_MINUTES,
+    };
+
+    clearLocalWorkspaceCache();
+    clearUserLocalFallbackProjects(firebaseUser?.uid);
+
+    if (firebaseUser) {
+      await resetServerWorkspaceApi();
+    }
+
+    projectsRef.current = [];
+    activitiesRef.current = [];
+    snapshotsRef.current = [];
+    settingsRef.current = resetSettings;
+
+    setProjects([]);
+    setActivities([]);
+    setSnapshots([]);
+    setLastUndoneActivity(null);
+    setActiveProjectId(null);
+    setActiveProjectTab('overview');
+    setSelectedCharacterId(null);
+    setSelectedChapterId(null);
+    setActivePage('dashboard');
+    setSettings(resetSettings);
+    saveLocalSettings(resetSettings);
+
+    void refreshSecurityOverview();
+    showToast(
+      languageRef.current === 'id'
+        ? 'Seluruh data tersimpan berhasil direset.'
+        : 'All saved workspace data has been reset.',
+      'success'
+    );
+    return true;
+  }, [firebaseUser, resolvedTheme, refreshSecurityOverview, showToast]);
 
   return (
     <AppContext.Provider
@@ -2546,8 +2453,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         retryLastSave,
         signInWithGoogle,
         signOut,
+        databaseInfo,
+        securitySession,
+        securityOverview,
+        isLoadingSecurity,
+        riskAlertDismissed,
+        dismissRiskAlert,
+        refreshSecurityOverview,
+        revokeSession,
+        revokeOtherSessions,
         projects,
         activities,
+        snapshots,
         settings,
         streakOverview,
         theme: resolvedTheme,
@@ -2591,6 +2508,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addChapter,
         updateChapter,
         deleteChapter,
+        getChapterSnapshots,
         createChapterSnapshot,
         restoreChapterSnapshot,
         deleteChapterSnapshot,
@@ -2615,6 +2533,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateSettings,
         exportWorkspaceData,
         importWorkspaceData,
+        resetWorkspaceData,
         uploadImage,
         deleteImage,
         toasts,

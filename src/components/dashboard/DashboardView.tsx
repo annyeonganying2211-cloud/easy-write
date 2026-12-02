@@ -13,6 +13,7 @@ import {
   getLocaleForLanguage,
   localizeActivityAction,
 } from '../../utils/i18n';
+import { getOptimizedImageKitUrl } from '../../utils/imagekit';
 import {
   BookOpen,
   CheckCircle2,
@@ -321,7 +322,11 @@ export const DashboardView: React.FC = () => {
                   <div className="flex items-center gap-3.5 overflow-hidden">
                     {project.coverImage ? (
                       <img
-                        src={project.coverImage}
+                        src={getOptimizedImageKitUrl(project.coverImage, {
+                          width: 200,
+                          quality: 82,
+                          format: 'auto',
+                        })}
                         alt={project.title}
                         referrerPolicy="no-referrer"
                         className="w-10 aspect-[16/25] object-cover rounded shadow-xs shrink-0"
