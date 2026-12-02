@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { DatabaseSync } from 'node:sqlite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,6 +25,37 @@ export interface D1ProviderInfo {
   databaseIdMasked: string | null;
 }
 
+interface SqliteStatementLike {
+  all: (...params: SqlParam[]) => unknown[];
+  run: (...params: SqlParam[]) => { changes?: number | bigint };
+}
+
+interface SqliteDatabaseLike {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatementLike;
+}
+
+const REQUIRED_TABLES = [
+  'users',
+  'projects',
+  'chapter_snapshots',
+  'activities',
+  'user_sessions',
+  'security_audit_logs',
+  'image_assets',
+] as const;
+
+function isProductionOrVercel(): boolean {
+  if (process.env.EASYWRITE_ALLOW_LOCAL_SQLITE === 'true') {
+    return false;
+  }
+  return (
+    process.env.VERCEL === '1' ||
+    Boolean(process.env.VERCEL_ENV) ||
+    process.env.NODE_ENV === 'production'
+  );
+}
+
 function getCloudflareConfig() {
   const accountId = (
     process.env.CLOUDFLARE_ACCOUNT_ID ||
@@ -44,8 +74,13 @@ function getCloudflareConfig() {
     ''
   ).trim();
 
-  const configured = Boolean(accountId && databaseId && apiToken);
-  return { accountId, databaseId, apiToken, configured };
+  const missing: string[] = [];
+  if (!accountId) missing.push('CLOUDFLARE_ACCOUNT_ID');
+  if (!databaseId) missing.push('CLOUDFLARE_D1_DATABASE_ID');
+  if (!apiToken) missing.push('CLOUDFLARE_API_TOKEN');
+
+  const configured = missing.length === 0;
+  return { accountId, databaseId, apiToken, configured, missing };
 }
 
 export function getDatabaseProviderInfo(): D1ProviderInfo {
@@ -53,19 +88,43 @@ export function getDatabaseProviderInfo(): D1ProviderInfo {
   const masked = cfg.databaseId
     ? `${cfg.databaseId.slice(0, 6)}...${cfg.databaseId.slice(-4)}`
     : null;
+
+  if (cfg.configured) {
+    return {
+      provider: 'cloudflare-d1',
+      configured: true,
+      databaseIdMasked: masked,
+    };
+  }
+
+  // In production / Vercel, never report local SQLite fallback.
+  if (isProductionOrVercel()) {
+    return {
+      provider: 'cloudflare-d1',
+      configured: false,
+      databaseIdMasked: masked,
+    };
+  }
+
   return {
-    provider: cfg.configured ? 'cloudflare-d1' : 'local-d1-sqlite',
-    configured: cfg.configured,
+    provider: 'local-d1-sqlite',
+    configured: false,
     databaseIdMasked: masked,
   };
 }
 
-let localDbInstance: DatabaseSync | null = null;
+let localDbInstance: SqliteDatabaseLike | null = null;
 let schemaInitialized = false;
 let schemaInitPromise: Promise<void> | null = null;
 
-function getLocalSqlite(): DatabaseSync {
+async function getLocalSqlite(): Promise<SqliteDatabaseLike> {
   if (!localDbInstance) {
+    // Load node:sqlite dynamically ONLY in local development so Vercel/Node.js
+    // production bundles never depend on node:sqlite or local disk storage.
+    const sqliteModuleId = 'node:sqlite';
+    const sqliteModule = (await import(/* @vite-ignore */ sqliteModuleId)) as {
+      DatabaseSync: new (dbPath: string) => SqliteDatabaseLike;
+    };
     const dbPath = (process.env.EASYWRITE_SQLITE_PATH || LOCAL_SQLITE_PATH).trim();
     if (dbPath !== ':memory:') {
       const dir = path.dirname(dbPath);
@@ -73,7 +132,7 @@ function getLocalSqlite(): DatabaseSync {
         fs.mkdirSync(dir, { recursive: true });
       }
     }
-    localDbInstance = new DatabaseSync(dbPath);
+    localDbInstance = new sqliteModule.DatabaseSync(dbPath);
     localDbInstance.exec('PRAGMA journal_mode = WAL;');
     localDbInstance.exec('PRAGMA foreign_keys = ON;');
   }
@@ -181,15 +240,22 @@ async function executeRawCloudflareD1<T = Record<string, unknown>>(
     accountId
   )}/d1/database/${encodeURIComponent(databaseId)}/query`;
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ sql, params }),
-    signal: AbortSignal.timeout(15000),
-  });
+  let response: globalThis.Response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ sql, params }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err: any) {
+    throw new Error(
+      `Unable to reach Cloudflare D1 API: ${err?.message || 'network timeout'}`
+    );
+  }
 
   const payload = (await response.json().catch(() => ({}))) as {
     success?: boolean;
@@ -216,11 +282,11 @@ async function executeRawCloudflareD1<T = Record<string, unknown>>(
   };
 }
 
-function executeRawLocalSqlite<T = Record<string, unknown>>(
+async function executeRawLocalSqlite<T = Record<string, unknown>>(
   sql: string,
   params: SqlParam[] = []
-): D1QueryResult<T> {
-  const db = getLocalSqlite();
+): Promise<D1QueryResult<T>> {
+  const db = await getLocalSqlite();
   const trimmed = sql.trim().toUpperCase();
   const isReader =
     trimmed.startsWith('SELECT') ||
@@ -244,10 +310,20 @@ async function runStatement<T = Record<string, unknown>>(
   sql: string,
   params: SqlParam[] = []
 ): Promise<D1QueryResult<T>> {
-  const { configured } = getCloudflareConfig();
-  if (configured) {
+  const cfg = getCloudflareConfig();
+  if (cfg.configured) {
     return executeRawCloudflareD1<T>(sql, params);
   }
+
+  // Fail closed in production / Vercel: NEVER silently fall back to local SQLite.
+  if (isProductionOrVercel()) {
+    throw new Error(
+      `Cloudflare D1 is not configured in production. Missing environment variable(s): ${cfg.missing.join(
+        ', '
+      )}.`
+    );
+  }
+
   return executeRawLocalSqlite<T>(sql, params);
 }
 
@@ -255,8 +331,21 @@ export async function ensureD1Schema(): Promise<void> {
   if (schemaInitialized) return;
   if (!schemaInitPromise) {
     schemaInitPromise = (async () => {
-      for (const stmt of SCHEMA_STATEMENTS) {
-        await runStatement(stmt, []);
+      // Fast read-only table check for serverless cold starts:
+      // if all existing D1 tables are already present, avoid unnecessary DDL calls
+      // and leave existing tables/data completely untouched.
+      const placeholders = REQUIRED_TABLES.map(() => '?').join(', ');
+      const existing = await runStatement<{ name: string }>(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`,
+        [...REQUIRED_TABLES]
+      );
+      const found = new Set(existing.results.map((r) => r.name));
+      const allPresent = REQUIRED_TABLES.every((t) => found.has(t));
+
+      if (!allPresent) {
+        for (const stmt of SCHEMA_STATEMENTS) {
+          await runStatement(stmt, []);
+        }
       }
       schemaInitialized = true;
     })().catch((err) => {

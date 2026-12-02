@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+.wrangler
+data
+worker
+worker-configuration.d.ts
+wrangler.jsonc

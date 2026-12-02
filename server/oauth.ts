@@ -47,35 +47,54 @@ export function getGoogleOAuthConfig() {
   };
 }
 
+function normalizeOriginCandidate(raw: string | undefined): string | null {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    return new URL(withScheme).origin;
+  } catch {
+    return null;
+  }
+}
+
 export function resolvePublicOrigin(req: Request): string {
-  const configured = (
-    process.env.APP_URL ||
-    process.env.RENDER_EXTERNAL_URL ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  if (configured) {
-    try {
-      return new URL(configured).origin;
-    } catch {
-      // fall through to request headers
-    }
+  // 1. Explicit canonical APP_URL if configured (e.g. AI Studio runtime or custom domain)
+  const explicitAppOrigin = normalizeOriginCandidate(process.env.APP_URL);
+  if (explicitAppOrigin) {
+    return explicitAppOrigin;
   }
 
+  // 2. Proxy/request headers (on Vercel, x-forwarded-host/host automatically reflect
+  //    the active production or custom domain without hardcoding temporary URLs)
   const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)
     ?.split(',')[0]
     ?.trim();
   const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)
     ?.split(',')[0]
     ?.trim();
-  const host = forwardedHost || req.headers.host || `localhost:${process.env.PORT || 3000}`;
-  const isLocal =
-    host.startsWith('localhost') ||
-    host.startsWith('127.0.0.1') ||
-    host.startsWith('[::1]');
-  const proto = forwardedProto || (req.secure ? 'https' : isLocal ? 'http' : 'https');
-  return `${proto}://${host}`;
+  const headerHost = forwardedHost || req.headers.host || '';
+  if (headerHost) {
+    const isLocal =
+      headerHost.startsWith('localhost') ||
+      headerHost.startsWith('127.0.0.1') ||
+      headerHost.startsWith('[::1]');
+    const proto =
+      forwardedProto ||
+      (process.env.VERCEL === '1' ? 'https' : req.secure ? 'https' : isLocal ? 'http' : 'https');
+    return `${proto}://${headerHost}`;
+  }
+
+  // 3. Platform fallback environment variables
+  const platformOrigin =
+    normalizeOriginCandidate(process.env.VERCEL_PROJECT_PRODUCTION_URL) ||
+    normalizeOriginCandidate(process.env.VERCEL_URL) ||
+    normalizeOriginCandidate(process.env.RENDER_EXTERNAL_URL);
+  if (platformOrigin) {
+    return platformOrigin;
+  }
+
+  return `http://localhost:${process.env.PORT || 3000}`;
 }
 
 export function getGoogleRedirectUri(req: Request): string {
@@ -153,7 +172,12 @@ export function extractSignedSessionToken(req: Request): string | null {
   return null;
 }
 
+function isVercelRuntime(): boolean {
+  return process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+}
+
 function isHttpsRequest(req: Request): boolean {
+  if (isVercelRuntime()) return true;
   const forwardedProto = (req.headers['x-forwarded-proto'] as string | undefined)
     ?.split(',')[0]
     ?.trim();
@@ -163,11 +187,18 @@ function isHttpsRequest(req: Request): boolean {
   return appUrl.startsWith('https://');
 }
 
+function resolveCookieSameSite(secure: boolean): 'Lax' | 'None' {
+  if (!secure) return 'Lax';
+  // On Vercel standalone HTTPS deployments, SameSite=Lax + Secure provides strong
+  // CSRF protection and works across all browsers (including Safari/Brave).
+  // In cross-origin HTTPS preview iframes (e.g. AI Studio), SameSite=None + Secure
+  // is required so cookies are sent inside the iframe.
+  return isVercelRuntime() ? 'Lax' : 'None';
+}
+
 export function setSessionCookie(req: Request, res: Response, signedToken: string): void {
   const secure = isHttpsRequest(req);
-  // SameSite=None + Secure is required inside cross-origin preview iframes;
-  // plain HTTP localhost uses SameSite=Lax so local dev browsers accept the cookie.
-  const sameSite = secure ? 'None' : 'Lax';
+  const sameSite = resolveCookieSameSite(secure);
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(signedToken)}`,
     'Path=/',
@@ -181,7 +212,7 @@ export function setSessionCookie(req: Request, res: Response, signedToken: strin
 
 export function clearSessionCookie(req: Request, res: Response): void {
   const secure = isHttpsRequest(req);
-  const sameSite = secure ? 'None' : 'Lax';
+  const sameSite = resolveCookieSameSite(secure);
   const attrs = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',

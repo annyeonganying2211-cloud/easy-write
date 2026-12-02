@@ -251,7 +251,7 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
 
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL === '1') {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
 
@@ -282,13 +282,17 @@ export function sameOriginGuardMiddleware(req: Request, res: Response, next: Nex
 
   const configuredOrigins = [
     process.env.APP_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    process.env.VERCEL_URL,
     process.env.RENDER_EXTERNAL_URL,
     ...(process.env.ALLOWED_ORIGINS || '').split(','),
   ];
   for (const candidate of configuredOrigins) {
     if (!candidate || !candidate.trim()) continue;
     try {
-      allowedHosts.add(new URL(candidate.trim()).host);
+      const trimmed = candidate.trim();
+      const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      allowedHosts.add(new URL(withScheme).host);
     } catch {
       // ignore invalid URL entry
     }
