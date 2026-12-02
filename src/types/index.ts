@@ -289,7 +289,7 @@ export interface AppUser {
   displayName: string;
   photoURL: string | null;
   emailVerified: boolean;
-  authMode: 'development';
+  authMode: 'google_oauth';
 }
 
 export interface SecuritySessionInfo {

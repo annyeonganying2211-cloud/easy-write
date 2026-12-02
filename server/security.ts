@@ -1,15 +1,18 @@
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
 import { executeD1, queryD1, queryOneD1 } from './d1Client';
+import { extractSignedSessionToken, verifySignedSessionToken } from './oauth';
 
 // Privacy-preserving hashing pepper (env override or random per-boot in-memory key)
 const FINGERPRINT_PEPPER =
-  process.env.SESSION_FINGERPRINT_PEPPER || crypto.randomBytes(32).toString('hex');
+  process.env.SESSION_FINGERPRINT_PEPPER ||
+  process.env.SESSION_SECRET ||
+  crypto.randomBytes(32).toString('hex');
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max session lifetime
 
 export type RiskLevel = 'low' | 'medium' | 'high';
-export type AuthMode = 'development';
+export type AuthMode = 'google_oauth';
 
 export interface AppUserIdentity {
   uid: string;
@@ -55,40 +58,86 @@ export interface LoginRiskAssessment {
   isNewNetwork: boolean;
 }
 
+interface ResolvedSessionAuth {
+  user: AppUserIdentity;
+  sessionId: string;
+}
+
 /**
- * DEVELOPMENT-ONLY SERVER-SIDE IDENTITY RESOLVER
+ * MULTI-USER VERIFIED SESSION IDENTITY RESOLVER
  *
  * Security invariants:
- * 1. Owner identity is ALWAYS resolved on the server from server-controlled environment variables.
- * 2. Arbitrary owner IDs from frontend headers, query strings, or request bodies are NEVER trusted.
- * 3. Every database read/write still enforces `owner_uid = req.authUser.uid`.
- * 4. Do NOT expose this unauthenticated development mode publicly as a production multi-user app.
- * 5. Extensible seam: replace `resolveRequestIdentity` when plugging in a future auth provider.
+ * 1. Identity is ALWAYS resolved server-side from an HMAC-signed session token
+ *    (HttpOnly cookie or Authorization Bearer fallback) matched against an active,
+ *    non-revoked, non-expired `user_sessions` row joined with `users` in Cloudflare D1.
+ * 2. Client-supplied UIDs or emails in headers, query strings, or bodies are NEVER trusted.
+ * 3. Every database read/write strictly scopes to `owner_uid = req.authUser.uid`.
+ * 4. Unauthenticated, expired, or revoked requests fail closed with HTTP 401.
  */
-const DEFAULT_DEV_OWNER_UID = 'easywrite-dev-owner';
-const DEFAULT_DEV_USER_EMAIL = 'dev@easywrite.local';
-const DEFAULT_DEV_USER_NAME = 'EasyWrite Author';
+export async function resolveRequestSession(
+  req: Request
+): Promise<{ status: 'ok'; data: ResolvedSessionAuth } | { status: 'missing' | 'revoked' }> {
+  const rawToken = extractSignedSessionToken(req);
+  if (!rawToken) {
+    return { status: 'missing' };
+  }
 
-export function resolveDevelopmentIdentity(): AppUserIdentity {
-  const rawUid = (process.env.DEV_OWNER_UID || '').trim();
-  const uid = /^[a-zA-Z0-9_\-]{3,128}$/.test(rawUid) ? rawUid : DEFAULT_DEV_OWNER_UID;
-  const email = (process.env.DEV_USER_EMAIL || DEFAULT_DEV_USER_EMAIL).trim() || DEFAULT_DEV_USER_EMAIL;
-  const displayName =
-    (process.env.DEV_USER_NAME || DEFAULT_DEV_USER_NAME).trim() || DEFAULT_DEV_USER_NAME;
+  const sessionId = verifySignedSessionToken(rawToken);
+  if (!sessionId) {
+    return { status: 'revoked' };
+  }
+
+  const row = await queryOneD1<{
+    session_id: string;
+    owner_uid: string;
+    expires_at: string;
+    revoked_at: string | null;
+    created_at: string;
+    email: string;
+    display_name: string;
+    photo_url: string;
+    email_verified: number;
+  }>(
+    `SELECT
+       s.session_id,
+       s.owner_uid,
+       s.expires_at,
+       s.revoked_at,
+       s.created_at,
+       u.email,
+       u.display_name,
+       u.photo_url,
+       u.email_verified
+     FROM user_sessions s
+     INNER JOIN users u ON u.uid = s.owner_uid
+     WHERE s.session_id = ?`,
+    [sessionId]
+  );
+
+  if (!row || row.revoked_at || Date.parse(row.expires_at) <= Date.now()) {
+    return { status: 'revoked' };
+  }
 
   return {
-    uid,
-    email,
-    emailVerified: true,
-    displayName,
-    photoUrl: '',
-    authMode: 'development',
-    authTime: Date.now(),
+    status: 'ok',
+    data: {
+      sessionId: row.session_id,
+      user: {
+        uid: row.owner_uid,
+        email: row.email || '',
+        emailVerified: Boolean(row.email_verified),
+        displayName: row.display_name || 'EasyWrite Author',
+        photoUrl: row.photo_url || '',
+        authMode: 'google_oauth',
+        authTime: Date.parse(row.created_at) || Date.now(),
+      },
+    },
   };
 }
 
-export async function resolveRequestIdentity(_req: Request): Promise<AppUserIdentity | null> {
-  return resolveDevelopmentIdentity();
+export async function resolveRequestIdentity(req: Request): Promise<AppUserIdentity | null> {
+  const resolved = await resolveRequestSession(req);
+  return resolved.status === 'ok' ? resolved.data.user : null;
 }
 
 export function extractClientIp(req: Request): string {
@@ -599,25 +648,37 @@ export async function requireAuthenticatedUser(
   res: Response,
   next: NextFunction
 ) {
-  const user = await resolveRequestIdentity(req);
-  if (!user) {
+  const resolved = await resolveRequestSession(req);
+  if (resolved.status !== 'ok') {
+    if (resolved.status === 'revoked') {
+      return res.status(401).json({
+        success: false,
+        code: 'session_revoked',
+        error: 'Your session has expired or been revoked. Please sign in again.',
+      });
+    }
     return res.status(401).json({
       success: false,
       code: 'auth_required',
-      error: 'Authentication required.',
+      error: 'Authentication required. Please sign in with Google.',
     });
   }
 
-  const sessionCheck = await validateSessionIfPresent(req, user.uid);
-  if (!sessionCheck.valid) {
-    return res.status(401).json({
-      success: false,
-      code: 'session_revoked',
-      error: 'This session has been revoked or expired. Please refresh the application.',
-    });
+  // If client also passes X-Session-Id, ensure it matches the verified session
+  const headerSessionId =
+    typeof req.headers['x-session-id'] === 'string' ? req.headers['x-session-id'].trim() : '';
+  if (headerSessionId && headerSessionId !== resolved.data.sessionId) {
+    const extraCheck = await validateSessionIfPresent(req, resolved.data.user.uid);
+    if (!extraCheck.valid) {
+      return res.status(401).json({
+        success: false,
+        code: 'session_revoked',
+        error: 'This session has been revoked or expired. Please sign in again.',
+      });
+    }
   }
 
-  req.authUser = user;
-  req.authSessionId = sessionCheck.sessionId;
+  req.authUser = resolved.data.user;
+  req.authSessionId = resolved.data.sessionId;
   return next();
 }

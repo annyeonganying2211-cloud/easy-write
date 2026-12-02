@@ -218,34 +218,23 @@ export const GlobalSettingsView: React.FC = () => {
                 </div>
                 <div className="text-xs text-neutral-500 flex flex-wrap items-center gap-2">
                   <span>{authUser.email}</span>
-                  {authUser.authMode === 'development' ? (
-                    <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                      ·{' '}
-                      {language === 'id'
-                        ? 'Mode Pengembangan (Tanpa Login)'
-                        : 'Development Mode (No Login Required)'}
-                    </span>
-                  ) : (
-                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                      ·{' '}
-                      {securityOverview?.emailVerified ?? securitySession?.emailVerified ?? true
-                        ? t('security.verifiedEmail')
-                        : t('security.unverifiedEmail')}
-                    </span>
-                  )}
+                  <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    ·{' '}
+                    {securityOverview?.emailVerified ?? securitySession?.emailVerified ?? authUser.emailVerified
+                      ? t('security.verifiedEmail')
+                      : t('security.unverifiedEmail')}
+                  </span>
                 </div>
               </div>
             </div>
-            {authUser.authMode !== 'development' && (
-              <button
-                type="button"
-                onClick={signOut}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>{t('settings.signOut')}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={signOut}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>{t('settings.signOut')}</span>
+            </button>
           </div>
         </section>
       )}

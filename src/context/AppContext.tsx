@@ -38,7 +38,9 @@ import {
   clearUserLocalFallbackProjects,
   clearLocalWorkspaceCache,
   setActiveSecuritySessionId,
+  setActiveAuthToken,
   setOnSessionRevokedHandler,
+  fetchGoogleAuthUrlApi,
   fetchCurrentIdentityApi,
   establishSecuritySessionApi,
   logoutSecuritySessionApi,
@@ -102,15 +104,14 @@ const MAX_ACTIVITIES = 150;
 const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
 
 interface AppContextType {
-  // Workspace Identity & Cloudflare D1 Persistence State
+  // Multi-User Google OAuth & Cloudflare D1 Persistence State
   authUser: AppUser | null;
   authReady: boolean;
   isDataLoading: boolean;
-  bootstrapError: string | null;
-  retryBootstrap: () => Promise<void>;
   saveStatus: SaveStatus;
   saveError: string | null;
   retryLastSave: () => Promise<void>;
+  signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   databaseInfo: DatabaseProviderInfo | null;
 
@@ -307,7 +308,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [authUser, setAuthUser] = useState<AppUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [isDataLoading, setIsDataLoading] = useState(false);
-  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [databaseInfo, setDatabaseInfo] = useState<DatabaseProviderInfo | null>(null);
 
   const authUserRef = useRef<AppUser | null>(authUser);
@@ -538,37 +538,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         await logoutSecuritySessionApi(reason);
       } else {
         setActiveSecuritySessionId(null);
-      }
-
-      // In development-only mode (no login gate), re-establish a fresh server session
-      // instead of stranding the workspace without an active identity.
-      if (authUserRef.current?.authMode === 'development') {
-        const refreshedSession = await establishSecuritySessionApi().catch(() => null);
-        if (refreshedSession) {
-          setSecuritySession(refreshedSession);
-          setDatabaseInfo(refreshedSession.database);
-          void refreshSecurityOverview();
-        }
-        if (reason === 'session_revoked') {
-          showToast(
-            languageRef.current === 'id'
-              ? 'Sesi sebelumnya telah dicabut. Sesi pengembangan baru telah dibuat.'
-              : 'Previous session was revoked. A fresh development session was started.',
-            'info'
-          );
-        }
-        return;
+        setActiveAuthToken(null);
       }
 
       recordedLoginKeyRef.current = null;
       recordedWorkKeyRef.current = null;
 
-      // Wipe sensitive cached manuscript data from browser storage on sign-out
+      // Wipe sensitive cached manuscript data from browser storage & React state on sign-out
+      // so switching accounts on the same browser never exposes another user's manuscripts.
       clearLocalWorkspaceCache();
       clearUserLocalFallbackProjects();
 
       authUserRef.current = null;
+      projectsRef.current = [];
+      activitiesRef.current = [];
+      snapshotsRef.current = [];
+
       setAuthUser(null);
+      setProjects([]);
+      setActivities([]);
+      setSnapshots([]);
+      setSaveStatus('idle');
+      setSaveError(null);
       setActivePage('dashboard');
       setActiveProjectId(null);
       setActiveProjectTab('overview');
@@ -576,6 +567,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSelectedChapterId(null);
       setSecuritySession(null);
       setSecurityOverview(null);
+      setRiskAlertDismissed(false);
 
       if (reason === 'idle_timeout') {
         showToast(
@@ -598,7 +590,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
     },
-    [refreshSecurityOverview, showToast]
+    [showToast]
   );
 
   const signOut = useCallback(async () => {
@@ -608,14 +600,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Listen for server-side session revocation (401 session_revoked)
   useEffect(() => {
     setOnSessionRevokedHandler(() => {
-      void performSecureSignOut('session_revoked');
+      if (authUserRef.current) {
+        void performSecureSignOut('session_revoked');
+      }
     });
     return () => setOnSessionRevokedHandler(null);
   }, [performSecureSignOut]);
 
-  // Idle session auto-lock timer (inactive in development-only mode where no login gate exists)
+  // Idle session auto-lock timer
   useEffect(() => {
-    if (!authUser || authUser.authMode === 'development') return;
+    if (!authUser) return;
     const timeoutMin =
       typeof settings.idleTimeoutMinutes === 'number'
         ? settings.idleTimeoutMinutes
@@ -743,63 +737,181 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSaveError(null);
   }, []);
 
-  const bootstrapWorkspace = useCallback(async () => {
-    setIsDataLoading(true);
-    setBootstrapError(null);
-    setRiskAlertDismissed(false);
+  const loadAuthenticatedWorkspace = useCallback(
+    async (options?: { silentIfUnauthenticated?: boolean }): Promise<boolean> => {
+      setIsDataLoading(true);
+      setRiskAlertDismissed(false);
 
-    try {
-      // 1. Register session & resolve server-side development identity
-      const sessionInfo = await establishSecuritySessionApi();
-      const resolvedUser = sessionInfo?.user || (await fetchCurrentIdentityApi());
+      try {
+        const resolvedUser = await fetchCurrentIdentityApi();
+        if (!resolvedUser) {
+          authUserRef.current = null;
+          setAuthUser(null);
+          setProjects([]);
+          setActivities([]);
+          setSnapshots([]);
+          setSecuritySession(null);
+          setSecurityOverview(null);
+          setAuthReady(true);
+          return false;
+        }
 
-      if (!resolvedUser) {
-        throw new Error(
-          languageRef.current === 'id'
-            ? 'Gagal terhubung ke server EasyWrite.'
-            : 'Unable to connect to the EasyWrite server.'
-        );
+        authUserRef.current = resolvedUser;
+        setAuthUser(resolvedUser);
+        setAuthReady(true);
+
+        const sessionInfo = await establishSecuritySessionApi();
+        if (sessionInfo) {
+          setSecuritySession(sessionInfo);
+          setDatabaseInfo(sessionInfo.database);
+          if (sessionInfo.user) {
+            authUserRef.current = sessionInfo.user;
+            setAuthUser(sessionInfo.user);
+          }
+        }
+
+        await reloadWorkspaceFromD1(resolvedUser);
+        void refreshSecurityOverview();
+        return true;
+      } catch (err: any) {
+        console.error('Workspace bootstrap failed:', err);
+        setAuthReady(true);
+        if (!options?.silentIfUnauthenticated) {
+          const message =
+            err?.message ||
+            (languageRef.current === 'id'
+              ? 'Gagal memuat ruang kerja dari server.'
+              : 'Failed to load workspace from server.');
+          setSaveStatus('error');
+          setSaveError(message);
+          showToast(
+            languageRef.current === 'id'
+              ? 'Gagal memuat ruang kerja dari database. Silakan muat ulang.'
+              : 'Unable to load your workspace from database. Please refresh.',
+            'warning'
+          );
+        }
+        return false;
+      } finally {
+        setIsDataLoading(false);
       }
-
-      authUserRef.current = resolvedUser;
-      setAuthUser(resolvedUser);
-      setAuthReady(true);
-
-      if (sessionInfo) {
-        setSecuritySession(sessionInfo);
-        setDatabaseInfo(sessionInfo.database);
-      }
-
-      // 2. Load workspace from Cloudflare D1
-      await reloadWorkspaceFromD1(resolvedUser);
-
-      // 3. Load security overview (active sessions + audit log) in background
-      void refreshSecurityOverview();
-    } catch (err: any) {
-      console.error('Workspace bootstrap failed:', err);
-      const message =
-        err?.message ||
-        (languageRef.current === 'id'
-          ? 'Gagal memuat ruang kerja dari server.'
-          : 'Failed to load workspace from server.');
-      setBootstrapError(message);
-      setSaveStatus('error');
-      setSaveError(message);
-      setAuthReady(true);
-      showToast(
-        languageRef.current === 'id'
-          ? 'Gagal memuat ruang kerja dari database. Silakan coba lagi.'
-          : 'Unable to load your workspace from database. Please retry.',
-        'warning'
-      );
-    } finally {
-      setIsDataLoading(false);
-    }
-  }, [reloadWorkspaceFromD1, refreshSecurityOverview, showToast]);
+    },
+    [reloadWorkspaceFromD1, refreshSecurityOverview, showToast]
+  );
 
   useEffect(() => {
-    void bootstrapWorkspace();
-  }, [bootstrapWorkspace]);
+    void loadAuthenticatedWorkspace({ silentIfUnauthenticated: true });
+  }, [loadAuthenticatedWorkspace]);
+
+  const signInWithGoogle = useCallback(async (): Promise<void> => {
+    const { url } = await fetchGoogleAuthUrlApi();
+
+    const width = 540;
+    const height = 680;
+    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+
+    const popup = window.open(
+      url,
+      'easywrite_google_oauth',
+      `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,location=yes,status=no`
+    );
+
+    if (!popup || popup.closed) {
+      if (window.top === window.self) {
+        window.location.assign(url);
+        return;
+      }
+      throw new Error(
+        languageRef.current === 'id'
+          ? 'Popup login diblokir oleh browser. Izinkan popup untuk situs ini lalu coba lagi.'
+          : 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.'
+      );
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let closeGraceTimer: number | null = null;
+
+      const cleanup = () => {
+        window.removeEventListener('message', handleMessage);
+        window.clearInterval(pollTimer);
+        if (closeGraceTimer !== null) window.clearTimeout(closeGraceTimer);
+      };
+
+      const isAllowedOrigin = (origin: string): boolean => {
+        if (!origin) return false;
+        if (origin === window.location.origin) return true;
+        try {
+          const host = new URL(origin).hostname;
+          return (
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host.endsWith('.run.app') ||
+            host.endsWith('.onrender.com')
+          );
+        } catch {
+          return false;
+        }
+      };
+
+      const handleMessage = (event: MessageEvent) => {
+        if (settled) return;
+        if (!isAllowedOrigin(event.origin)) return;
+        const data = event.data;
+        if (!data || typeof data !== 'object') return;
+
+        if (data.type === 'EASYWRITE_OAUTH_SUCCESS') {
+          settled = true;
+          cleanup();
+          if (typeof data.sessionToken === 'string' && data.sessionToken) {
+            setActiveAuthToken(data.sessionToken);
+          }
+          void loadAuthenticatedWorkspace({ silentIfUnauthenticated: false })
+            .then((ok) => {
+              if (!ok) {
+                reject(
+                  new Error(
+                    languageRef.current === 'id'
+                      ? 'Login berhasil, tetapi sesi tidak dapat diverifikasi. Coba lagi.'
+                      : 'Sign-in succeeded, but the session could not be verified. Please try again.'
+                  )
+                );
+                return;
+              }
+              resolve();
+            })
+            .catch(reject);
+        } else if (data.type === 'EASYWRITE_OAUTH_ERROR') {
+          settled = true;
+          cleanup();
+          reject(
+            new Error(
+              typeof data.error === 'string' && data.error
+                ? data.error
+                : translate(languageRef.current, 'auth.signInError')
+            )
+          );
+        }
+      };
+
+      window.addEventListener('message', handleMessage);
+
+      const pollTimer = window.setInterval(() => {
+        if (settled) return;
+        if (popup.closed) {
+          window.clearInterval(pollTimer);
+          closeGraceTimer = window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              resolve();
+            }
+          }, 450);
+        }
+      }, 450);
+    });
+  }, [loadAuthenticatedWorkspace]);
 
   // Automatic Daily Login Streak Recording (persisted in Cloudflare D1)
   useEffect(() => {
@@ -2457,11 +2569,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         authUser,
         authReady,
         isDataLoading,
-        bootstrapError,
-        retryBootstrap: bootstrapWorkspace,
         saveStatus,
         saveError,
         retryLastSave,
+        signInWithGoogle,
         signOut,
         databaseInfo,
         securitySession,

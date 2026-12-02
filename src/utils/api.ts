@@ -16,8 +16,9 @@ const LOCAL_STORAGE_KEY_ACTIVITIES = 'easywrite_activities_v1';
 const LOCAL_STORAGE_KEY_SETTINGS = 'easywrite_settings_v1';
 const LOCAL_FALLBACK_PROJECTS_PREFIX = 'easywrite_local_fallback_projects_v1_';
 
-// Server-tracked session ID held strictly in JS memory — NEVER persisted in localStorage/sessionStorage
+// Server-tracked session ID & signed token held strictly in JS memory — NEVER persisted in localStorage/sessionStorage
 let activeSecuritySessionId: string | null = null;
+let activeAuthToken: string | null = null;
 let sessionRevokedHandler: (() => void) | null = null;
 
 export function generateStableId(prefix = 'id'): string {
@@ -33,6 +34,10 @@ export function getActiveSecuritySessionId(): string | null {
 
 export function setActiveSecuritySessionId(sessionId: string | null): void {
   activeSecuritySessionId = sessionId;
+}
+
+export function setActiveAuthToken(token: string | null): void {
+  activeAuthToken = token && token.trim() ? token.trim() : null;
 }
 
 export function setOnSessionRevokedHandler(handler: (() => void) | null): void {
@@ -158,10 +163,22 @@ function getAuthenticatedHeaders(
   extra?: Record<string, string>
 ): Record<string, string> {
   const headers: Record<string, string> = { ...(extra || {}) };
+  if (activeAuthToken) {
+    headers.Authorization = `Bearer ${activeAuthToken}`;
+  }
   if (activeSecuritySessionId) {
     headers['X-Session-Id'] = activeSecuritySessionId;
   }
   return headers;
+}
+
+async function parseJsonSafe<T = Record<string, any>>(res: Response): Promise<T> {
+  try {
+    const parsed = await res.json();
+    return (parsed && typeof parsed === 'object' ? parsed : {}) as T;
+  } catch {
+    return {} as T;
+  }
 }
 
 async function authFetch(
@@ -171,6 +188,7 @@ async function authFetch(
 ): Promise<Response> {
   const headers = getAuthenticatedHeaders(extraHeaders);
   const response = await fetch(url, {
+    credentials: 'include',
     ...init,
     headers: {
       ...headers,
@@ -180,9 +198,10 @@ async function authFetch(
 
   if (response.status === 401) {
     const cloned = response.clone();
-    const body = await cloned.json().catch(() => ({}));
+    const body = await parseJsonSafe<{ code?: string }>(cloned);
     if (body?.code === 'session_revoked' && sessionRevokedHandler) {
       activeSecuritySessionId = null;
+      activeAuthToken = null;
       sessionRevokedHandler();
     }
   }
@@ -191,14 +210,49 @@ async function authFetch(
 }
 
 // ============================================================================
-// Security Session & Risk Management APIs (Cloudflare D1)
+// Google OAuth 2.0, Security Session & Risk Management APIs (Cloudflare D1)
 // ============================================================================
+
+export interface AuthConfigInfo {
+  provider: 'google';
+  configured: boolean;
+  redirectUri: string;
+}
+
+export async function fetchAuthConfigApi(): Promise<AuthConfigInfo | null> {
+  try {
+    const res = await fetch('/api/auth/config', { credentials: 'include' });
+    if (!res.ok) return null;
+    const json = await parseJsonSafe<{ success?: boolean; data?: AuthConfigInfo }>(res);
+    return json?.success && json?.data ? json.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchGoogleAuthUrlApi(): Promise<{
+  url: string;
+  redirectUri: string;
+}> {
+  const openerOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const query = openerOrigin ? `?openerOrigin=${encodeURIComponent(openerOrigin)}` : '';
+  const res = await fetch(`/api/auth/google/url${query}`, { credentials: 'include' });
+  const json = await parseJsonSafe<{
+    success?: boolean;
+    error?: string;
+    data?: { url: string; redirectUri: string };
+  }>(res);
+  if (!res.ok || !json?.success || !json?.data?.url) {
+    throw new Error(json?.error || 'Unable to start Google Sign-In.');
+  }
+  return json.data;
+}
 
 export async function fetchCurrentIdentityApi(): Promise<AppUser | null> {
   const res = await authFetch('/api/auth/me');
   if (!res.ok) return null;
-  const json = await res.json().catch(() => ({}));
-  return json?.success && json?.data ? (json.data as AppUser) : null;
+  const json = await parseJsonSafe<{ success?: boolean; data?: AppUser }>(res);
+  return json?.success && json?.data ? json.data : null;
 }
 
 export async function establishSecuritySessionApi(): Promise<SecuritySessionInfo | null> {
@@ -213,10 +267,10 @@ export async function establishSecuritySessionApi(): Promise<SecuritySessionInfo
     { 'Content-Type': 'application/json' }
   );
   if (!res.ok) return null;
-  const json = await res.json().catch(() => ({}));
+  const json = await parseJsonSafe<{ success?: boolean; data?: SecuritySessionInfo }>(res);
   if (json?.success && json?.data?.sessionId) {
     activeSecuritySessionId = json.data.sessionId;
-    return json.data as SecuritySessionInfo;
+    return json.data;
   }
   return null;
 }
@@ -236,14 +290,15 @@ export async function logoutSecuritySessionApi(reason?: 'manual' | 'idle_timeout
     // Best-effort server revocation
   } finally {
     activeSecuritySessionId = null;
+    activeAuthToken = null;
   }
 }
 
 export async function fetchSecurityOverviewApi(): Promise<SecurityOverviewData | null> {
   const res = await authFetch('/api/security/overview');
   if (!res.ok) return null;
-  const json = await res.json().catch(() => ({}));
-  return json?.success ? (json.data as SecurityOverviewData) : null;
+  const json = await parseJsonSafe<{ success?: boolean; data?: SecurityOverviewData }>(res);
+  return json?.success && json?.data ? json.data : null;
 }
 
 export async function revokeSessionApi(sessionId: string): Promise<boolean> {
@@ -263,7 +318,7 @@ export async function revokeOtherSessionsApi(): Promise<number> {
     { 'Content-Type': 'application/json' }
   );
   if (!res.ok) return 0;
-  const json = await res.json().catch(() => ({}));
+  const json = await parseJsonSafe<{ revokedCount?: number }>(res);
   return Number(json?.revokedCount || 0);
 }
 
@@ -302,11 +357,11 @@ export interface D1WorkspaceResponse {
 
 export async function fetchWorkspaceD1Api(): Promise<D1WorkspaceResponse> {
   const res = await authFetch('/api/workspace');
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
+  const json = await parseJsonSafe<{ success?: boolean; error?: string; data?: D1WorkspaceResponse }>(res);
+  if (!res.ok || !json?.success || !json?.data) {
     throw new Error(json?.error || 'Failed to load workspace from Cloudflare D1.');
   }
-  return json.data as D1WorkspaceResponse;
+  return json.data;
 }
 
 export async function createProjectD1Api(project: Project): Promise<Project> {
@@ -318,11 +373,11 @@ export async function createProjectD1Api(project: Project): Promise<Project> {
     },
     { 'Content-Type': 'application/json' }
   );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
+  const json = await parseJsonSafe<{ success?: boolean; error?: string; data?: Project }>(res);
+  if (!res.ok || !json?.success || !json?.data) {
     throw new Error(json?.error || 'Failed to save project.');
   }
-  return json.data as Project;
+  return json.data;
 }
 
 export async function updateProjectD1Api(project: Project): Promise<Project> {
@@ -334,11 +389,11 @@ export async function updateProjectD1Api(project: Project): Promise<Project> {
     },
     { 'Content-Type': 'application/json' }
   );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
+  const json = await parseJsonSafe<{ success?: boolean; error?: string; data?: Project }>(res);
+  if (!res.ok || !json?.success || !json?.data) {
     throw new Error(json?.error || 'Failed to update project.');
   }
-  return json.data as Project;
+  return json.data;
 }
 
 export async function deleteProjectD1Api(projectId: string): Promise<void> {
@@ -346,7 +401,7 @@ export async function deleteProjectD1Api(projectId: string): Promise<void> {
     method: 'DELETE',
   });
   if (!res.ok) {
-    const json = await res.json().catch(() => ({}));
+    const json = await parseJsonSafe<{ error?: string }>(res);
     throw new Error(json?.error || 'Failed to delete project.');
   }
 }
@@ -360,11 +415,11 @@ export async function createActivityD1Api(activity: Activity): Promise<Activity>
     },
     { 'Content-Type': 'application/json' }
   );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
+  const json = await parseJsonSafe<{ success?: boolean; error?: string; data?: Activity }>(res);
+  if (!res.ok || !json?.success || !json?.data) {
     throw new Error(json?.error || 'Failed to record activity.');
   }
-  return json.data as Activity;
+  return json.data;
 }
 
 export async function deleteActivityD1Api(activityId: string): Promise<void> {
@@ -382,11 +437,11 @@ export async function createSnapshotD1Api(snapshot: ChapterSnapshot): Promise<Ch
     },
     { 'Content-Type': 'application/json' }
   );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
+  const json = await parseJsonSafe<{ success?: boolean; error?: string; data?: ChapterSnapshot }>(res);
+  if (!res.ok || !json?.success || !json?.data) {
     throw new Error(json?.error || 'Failed to save chapter snapshot.');
   }
-  return json.data as ChapterSnapshot;
+  return json.data;
 }
 
 export async function deleteSnapshotD1Api(snapshotId: string): Promise<void> {
@@ -406,11 +461,11 @@ export async function updateSettingsD1Api(
     },
     { 'Content-Type': 'application/json' }
   );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
+  const json = await parseJsonSafe<{ success?: boolean; error?: string; data?: UserSettings }>(res);
+  if (!res.ok || !json?.success || !json?.data) {
     throw new Error(json?.error || 'Failed to update preferences.');
   }
-  return json.data as UserSettings;
+  return json.data;
 }
 
 export async function importWorkspaceD1Api(payload: {
@@ -445,7 +500,7 @@ export async function parseAutoInputApi(
       { 'Content-Type': 'application/json' }
     );
     if (res.ok) {
-      const data = await res.json();
+      const data = await parseJsonSafe<{ success?: boolean; data?: AutoInputParseResult }>(res);
       if (data?.success && data?.data) return data.data;
     }
   } catch (err) {
@@ -538,7 +593,11 @@ export async function uploadImageApi(params: UploadImageParams): Promise<UploadI
     { 'Content-Type': 'application/json' }
   );
 
-  const data = await res.json().catch(() => ({}));
+  const data = await parseJsonSafe<{
+    success?: boolean;
+    error?: string;
+    image?: UploadImageResult;
+  }>(res);
   if (!res.ok) {
     throw new Error(data.error || 'Failed to upload image to ImageKit.');
   }

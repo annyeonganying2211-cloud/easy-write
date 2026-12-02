@@ -17,6 +17,7 @@ import {
   queryOneD1,
 } from './server/d1Client';
 import {
+  AppUserIdentity,
   AuthenticatedRequest,
   createOrRefreshUserSession,
   createRateLimiter,
@@ -33,6 +34,16 @@ import {
   sameOriginGuardMiddleware,
   securityHeadersMiddleware,
 } from './server/security';
+import {
+  buildGoogleAuthorizationUrl,
+  clearSessionCookie,
+  exchangeGoogleCodeForVerifiedAccount,
+  getGoogleOAuthConfig,
+  getGoogleRedirectUri,
+  setSessionCookie,
+  signSessionToken,
+  verifyAndConsumeOAuthState,
+} from './server/oauth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,8 +116,7 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-async function ensureUserRow(req: AuthenticatedRequest): Promise<UserSettings> {
-  const user = req.authUser!;
+async function upsertVerifiedUserRow(user: AppUserIdentity): Promise<UserSettings> {
   const nowIso = new Date().toISOString();
   const existing = await queryOneD1<{ uid: string; settings_json: string }>(
     `SELECT uid, settings_json FROM users WHERE uid = ?`,
@@ -151,6 +161,10 @@ async function ensureUserRow(req: AuthenticatedRequest): Promise<UserSettings> {
   return initialSettings;
 }
 
+async function ensureUserRow(req: AuthenticatedRequest): Promise<UserSettings> {
+  return upsertVerifiedUserRow(req.authUser!);
+}
+
 // Express app setup with hardened security defaults
 const app = express();
 app.disable('x-powered-by');
@@ -186,13 +200,15 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     await ensureD1Schema();
     res.json({
       success: true,
-      authMode: 'development',
+      authMode: 'google_oauth',
+      oauthConfigured: getGoogleOAuthConfig().configured,
       database: getDatabaseProviderInfo(),
     });
   } catch (err: any) {
     res.status(503).json({
       success: false,
-      authMode: 'development',
+      authMode: 'google_oauth',
+      oauthConfigured: getGoogleOAuthConfig().configured,
       error: err?.message || 'Database health check failed',
       database: getDatabaseProviderInfo(),
     });
@@ -200,8 +216,199 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 });
 
 // ============================================================================
-// Server-Side Identity, Session & Risk Management Endpoints
+// Multi-User Google OAuth 2.0 / OIDC & Verified Session Endpoints
 // ============================================================================
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderOAuthCallbackHtml(params: {
+  ok: boolean;
+  sessionToken?: string;
+  openerOrigin?: string;
+  errorMessage?: string;
+}): string {
+  const payload = params.ok
+    ? { type: 'EASYWRITE_OAUTH_SUCCESS', sessionToken: params.sessionToken || '' }
+    : { type: 'EASYWRITE_OAUTH_ERROR', error: params.errorMessage || 'Google sign-in failed.' };
+  const serializedPayload = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const serializedOrigin = JSON.stringify(params.openerOrigin || '*').replace(/</g, '\\u003c');
+  const heading = params.ok ? 'Sign-in complete' : 'Sign-in could not be completed';
+  const bodyText = params.ok
+    ? 'You have signed in to EasyWrite. This window will close automatically.'
+    : escapeHtml(params.errorMessage || 'Please close this window and try again.');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EasyWrite Sign-In</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #fafafa; color: #171717; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
+    .card { max-width: 380px; width: 100%; background: #fff; border: 1px solid #e5e5e5; border-radius: 12px; padding: 24px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.05); }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    p { font-size: 13px; color: #525252; margin: 0; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${heading}</h1>
+    <p>${bodyText}</p>
+  </div>
+  <script>
+    (function () {
+      var payload = ${serializedPayload};
+      var targetOrigin = ${serializedOrigin};
+      try {
+        if (window.opener && !window.opener.closed) {
+          try {
+            window.opener.postMessage(payload, targetOrigin);
+          } catch (_e) {
+            window.opener.postMessage(payload, '*');
+          }
+          window.close();
+          return;
+        }
+      } catch (_err) {}
+      if (payload.type === 'EASYWRITE_OAUTH_SUCCESS') {
+        window.location.replace('/');
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+app.get('/api/auth/config', (req: Request, res: Response) => {
+  const cfg = getGoogleOAuthConfig();
+  res.json({
+    success: true,
+    data: {
+      provider: 'google',
+      configured: cfg.configured,
+      redirectUri: getGoogleRedirectUri(req),
+    },
+  });
+});
+
+app.get('/api/auth/google/url', authRateLimiter, (req: Request, res: Response) => {
+  const cfg = getGoogleOAuthConfig();
+  if (!cfg.configured) {
+    return res.status(503).json({
+      success: false,
+      code: 'oauth_not_configured',
+      error:
+        'Google Sign-In is not configured on this server yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
+      redirectUri: getGoogleRedirectUri(req),
+    });
+  }
+
+  try {
+    const openerOrigin =
+      typeof req.query.openerOrigin === 'string' ? req.query.openerOrigin : undefined;
+    const { url, redirectUri } = buildGoogleAuthorizationUrl({ req, openerOrigin });
+    return res.json({
+      success: true,
+      data: { url, redirectUri },
+    });
+  } catch (err: any) {
+    console.error('Failed to construct Google OAuth URL:', err);
+    return res.status(500).json({
+      success: false,
+      error: 'Unable to start Google Sign-In.',
+    });
+  }
+});
+
+const handleGoogleOAuthCallback = async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+
+  const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const stateParam = typeof req.query.state === 'string' ? req.query.state : '';
+
+  if (oauthError) {
+    const message =
+      oauthError === 'access_denied'
+        ? 'Google Sign-In was cancelled.'
+        : `Google Sign-In returned an error: ${oauthError}`;
+    return res.status(400).send(renderOAuthCallbackHtml({ ok: false, errorMessage: message }));
+  }
+
+  if (!code || !stateParam) {
+    return res.status(400).send(
+      renderOAuthCallbackHtml({
+        ok: false,
+        errorMessage: 'Missing authorization code or state parameter.',
+      })
+    );
+  }
+
+  const verifiedState = verifyAndConsumeOAuthState(stateParam);
+  if (!verifiedState) {
+    return res.status(400).send(
+      renderOAuthCallbackHtml({
+        ok: false,
+        errorMessage: 'Sign-in request expired or was already used. Please try again.',
+      })
+    );
+  }
+
+  try {
+    const account = await exchangeGoogleCodeForVerifiedAccount({
+      code,
+      codeVerifier: verifiedState.verifier,
+      redirectUri: verifiedState.redirectUri,
+    });
+
+    const userIdentity: AppUserIdentity = {
+      uid: account.uid,
+      email: account.email,
+      emailVerified: account.emailVerified,
+      displayName: account.displayName,
+      photoUrl: account.photoUrl,
+      authMode: 'google_oauth',
+      authTime: Date.now(),
+    };
+
+    await upsertVerifiedUserRow(userIdentity);
+    const { session } = await createOrRefreshUserSession({
+      user: userIdentity,
+      req,
+      existingSessionId: null,
+    });
+
+    const signedToken = signSessionToken(session.session_id);
+    setSessionCookie(req, res, signedToken);
+
+    return res.status(200).send(
+      renderOAuthCallbackHtml({
+        ok: true,
+        sessionToken: signedToken,
+        openerOrigin: verifiedState.openerOrigin,
+      })
+    );
+  } catch (err: any) {
+    console.error('Google OAuth callback error:', err);
+    return res.status(401).send(
+      renderOAuthCallbackHtml({
+        ok: false,
+        openerOrigin: verifiedState.openerOrigin,
+        errorMessage: err?.message || 'Unable to verify your Google account. Please try again.',
+      })
+    );
+  }
+};
+
+app.get(['/auth/google/callback', '/auth/google/callback/'], authRateLimiter, handleGoogleOAuthCallback);
 
 app.get(
   '/api/auth/me',
@@ -251,6 +458,9 @@ app.post(
         req,
         existingSessionId: requestedSessionId,
       });
+
+      const signedToken = signSessionToken(session.session_id);
+      setSessionCookie(req, res, signedToken);
 
       const activeSessions = await listActiveUserSessions(user.uid);
       res.json({
@@ -306,9 +516,11 @@ app.post(
         deviceLabel: parseDeviceLabel(req.headers['user-agent']),
         ipMasked: maskIpAddress(extractClientIp(req)),
       });
+      clearSessionCookie(req, res);
       res.json({ success: true });
     } catch (err: any) {
       console.error('Logout error:', err);
+      clearSessionCookie(req, res);
       res.status(500).json({ success: false, error: 'Failed to close session.' });
     }
   }
@@ -1450,9 +1662,12 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`easywrite server running on http://0.0.0.0:${PORT}`);
-    console.warn(
-      '[easywrite] Running in DEVELOPMENT-ONLY server-side identity mode (no end-user authentication). Do not expose publicly as a multi-user production app without enabling authentication.'
-    );
+    const oauthCfg = getGoogleOAuthConfig();
+    if (!oauthCfg.configured) {
+      console.warn(
+        '[easywrite] GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not set yet. Multi-user Google Sign-In requires both environment variables.'
+      );
+    }
   });
 }
 

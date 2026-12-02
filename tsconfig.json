@@ -23,5 +23,13 @@
     },
     "allowImportingTsExtensions": true,
     "noEmit": true
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "dist",
+    "worker",
+    "worker-configuration.d.ts",
+    "server/devD1Bridge.ts",
+    "src/auth/authClient.ts"
+  ]
 }

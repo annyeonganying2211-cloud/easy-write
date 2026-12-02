@@ -226,15 +226,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ isMobileOpen, setIsMobileOpen 
                     {settings.penName || authUser?.displayName || settings.authorName}
                   </div>
                   <div className="text-[10px] text-neutral-400 truncate">
-                    {authUser?.authMode === 'development'
-                      ? `${settings.dailyGoal} ${t('nav.wordsPerDay')}`
-                      : authUser?.email || `${settings.dailyGoal} ${t('nav.wordsPerDay')}`}
+                    {authUser?.email || `${settings.dailyGoal} ${t('nav.wordsPerDay')}`}
                   </div>
                 </div>
               )}
             </div>
 
-            {!isCollapsed && authUser && authUser.authMode !== 'development' && (
+            {!isCollapsed && authUser && (
               <button
                 onClick={signOut}
                 className="p-2 text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-lg transition-colors shrink-0"
