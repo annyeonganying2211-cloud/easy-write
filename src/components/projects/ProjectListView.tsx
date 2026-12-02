@@ -273,7 +273,7 @@ export const ProjectListView: React.FC = () => {
                           format: 'auto',
                         })}
                         alt={project.title}
-                        referrerPolicy="no-referrer"
+                        referrerPolicy="strict-origin-when-cross-origin"
                         className="w-12 aspect-[16/25] object-cover rounded shadow-xs shrink-0 cursor-pointer"
                         onClick={() => handleOpenProject(project.id)}
                       />
@@ -414,7 +414,7 @@ export const ProjectListView: React.FC = () => {
                       format: 'auto',
                     })}
                     alt={project.title}
-                    referrerPolicy="no-referrer"
+                    referrerPolicy="strict-origin-when-cross-origin"
                     className="w-9 aspect-[16/25] object-cover rounded shadow-xs shrink-0"
                   />
                 ) : (

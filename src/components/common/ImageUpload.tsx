@@ -1,5 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Upload, X, Crop, RefreshCw, AlertCircle, FileImage, Check } from 'lucide-react';
+import React, { useState, useRef, useEffect, useId } from 'react';
+import { Upload, X, Crop, RefreshCw, AlertCircle, RotateCcw } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ImageCropModal } from './ImageCropModal';
 
@@ -12,7 +12,20 @@ function dataUrlToFile(dataUrl: string, fileName: string): File {
   for (let i = 0; i < len; i++) {
     u8arr[i] = binaryStr.charCodeAt(i);
   }
-  return new File([u8arr], fileName, { type: mime });
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+  const baseName = (fileName || 'image').replace(/\.[^.]+$/, '') || 'image';
+  return new File([u8arr], `${baseName}.${ext}`, { type: mime });
+}
+
+function appendPreviewRetryParam(url: string, retryNonce: number): string {
+  if (!retryNonce || url.startsWith('data:') || url.startsWith('blob:')) return url;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set('_retry', String(retryNonce));
+    return parsed.toString();
+  } catch {
+    return url;
+  }
 }
 
 interface ImageUploadProps {
@@ -38,10 +51,15 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
   onUploadingChange,
   className = '',
 }) => {
-  const { uploadImage, deleteImage, showToast, t } = useApp();
+  const { uploadImage, deleteImage, showToast, t, language } = useApp();
   const effectiveAspectLabel = aspectRatioLabel ?? t('proj.bookCoverRatio');
+  const inputId = useId();
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(currentImageUrl || null);
+  const [previewStatus, setPreviewStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>(
+    currentImageUrl ? 'loading' : 'idle'
+  );
+  const [previewRetryNonce, setPreviewRetryNonce] = useState<number>(0);
   const [filename, setFilename] = useState<string>('');
   const [fileSizeBytes, setFileSizeBytes] = useState<number>(0);
   const [isUploading, setIsUploading] = useState(false);
@@ -52,6 +70,8 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
   // Sync external changes to preview
   useEffect(() => {
     setPreviewUrl(currentImageUrl || null);
+    setPreviewRetryNonce(0);
+    setPreviewStatus(currentImageUrl ? 'loading' : 'idle');
     if (!currentImageUrl) {
       setFilename('');
       setFileSizeBytes(0);
@@ -99,6 +119,8 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
         setIsCropOpen(true);
       } else {
         // Direct upload
+        setPreviewUrl(dataUrl);
+        setPreviewStatus('loading');
         await handleExecuteUpload(file, dataUrl);
       }
     };
@@ -117,7 +139,23 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
         altText: altText || defaultAltText,
       });
 
+      if (!uploaded?.url || !/^https:\/\//i.test(uploaded.url)) {
+        throw new Error(
+          language === 'id'
+            ? 'Server tidak mengembalikan URL gambar HTTPS yang valid.'
+            : 'Server did not return a valid HTTPS image URL.'
+        );
+      }
+
+      setPreviewRetryNonce(0);
+      setPreviewStatus('loading');
       setPreviewUrl(uploaded.url);
+      if (uploaded.sizeBytes && uploaded.sizeBytes > 0) {
+        setFileSizeBytes(uploaded.sizeBytes);
+      }
+      if (!filename && uploaded.filename) {
+        setFilename(uploaded.filename);
+      }
       onImageChange({
         id: uploaded.id,
         url: uploaded.url,
@@ -127,6 +165,7 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
       setErrorMessage(err.message || t('upload.failed'));
       // Keep previous image if failed
       setPreviewUrl(currentImageUrl || null);
+      setPreviewStatus(currentImageUrl ? 'loading' : 'idle');
     } finally {
       setIsUploading(false);
       onUploadingChange?.(false);
@@ -158,6 +197,8 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
       } catch (e) {}
     }
     setPreviewUrl(null);
+    setPreviewStatus('idle');
+    setPreviewRetryNonce(0);
     setFilename('');
     setFileSizeBytes(0);
     setErrorMessage(null);
@@ -167,6 +208,8 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
 
   const handleCropApplied = async (croppedBase64: string) => {
     setIsCropOpen(false);
+    setPreviewRetryNonce(0);
+    setPreviewStatus('loading');
     setPreviewUrl(croppedBase64);
     await handleExecuteUpload(null, croppedBase64);
   };
@@ -177,6 +220,10 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
+  const renderedPreviewSrc = previewUrl
+    ? appendPreviewRetryParam(previewUrl, previewRetryNonce)
+    : null;
+
   return (
     <div className={`space-y-3 ${className}`}>
       <input
@@ -185,11 +232,11 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
         accept="image/jpeg,image/png,image/webp"
         onChange={handleFileSelect}
         className="hidden"
-        id="imageUploadInput"
+        id={inputId}
       />
 
       {/* State 1: Image already selected / uploaded */}
-      {previewUrl ? (
+      {previewUrl && renderedPreviewSrc ? (
         <div className="p-4 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/60 dark:bg-neutral-800/40 space-y-3">
           <div className="flex items-start gap-4">
             <div
@@ -198,9 +245,24 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
               }`}
             >
               <img
-                src={previewUrl}
+                key={`${previewUrl}-${previewRetryNonce}`}
+                src={renderedPreviewSrc}
                 alt={altText || defaultAltText || 'Preview'}
-                referrerPolicy="no-referrer"
+                referrerPolicy="strict-origin-when-cross-origin"
+                onLoad={() => {
+                  setPreviewStatus('loaded');
+                  setErrorMessage((prev) =>
+                    prev && prev.includes('preview') ? null : prev
+                  );
+                }}
+                onError={() => {
+                  setPreviewStatus('error');
+                  setErrorMessage(
+                    language === 'id'
+                      ? 'Pratinjau gambar gagal dimuat dari ImageKit. Periksa akses URL gambar atau coba muat ulang.'
+                      : 'Image preview could not be loaded from ImageKit. Check image URL accessibility or retry.'
+                  );
+                }}
                 className="w-full h-full object-cover"
               />
               {isUploading && (
@@ -222,13 +284,42 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
                 )}
               </div>
 
-              <p className="text-[11px] text-neutral-500">
-                {t('upload.readyDesc')}
+              <p
+                className={`text-[11px] ${
+                  previewStatus === 'error'
+                    ? 'text-rose-600 dark:text-rose-400 font-medium'
+                    : 'text-neutral-500'
+                }`}
+              >
+                {isUploading
+                  ? language === 'id'
+                    ? 'Mengunggah gambar ke ImageKit...'
+                    : 'Uploading image to ImageKit...'
+                  : previewStatus === 'error'
+                  ? language === 'id'
+                    ? 'Pratinjau gagal dimuat. URL gambar tidak dapat diakses browser.'
+                    : 'Preview failed to load. The image URL could not be loaded by the browser.'
+                  : t('upload.readyDesc')}
               </p>
 
               {/* Action buttons */}
               <div className="flex flex-wrap items-center gap-2 pt-2">
-                {enableCropping && (
+                {previewStatus === 'error' && !isUploading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMessage(null);
+                      setPreviewStatus('loading');
+                      setPreviewRetryNonce((n) => n + 1);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-md hover:bg-amber-100"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{language === 'id' ? 'Muat Ulang Pratinjau' : 'Retry Preview'}</span>
+                  </button>
+                )}
+
+                {enableCropping && previewStatus !== 'error' && (
                   <button
                     type="button"
                     onClick={() => {

@@ -222,7 +222,7 @@ export async function loadImageForExport(
       if (withCors) {
         img.crossOrigin = 'anonymous';
       }
-      img.referrerPolicy = 'no-referrer';
+      img.referrerPolicy = 'strict-origin-when-cross-origin';
       img.onload = () => resolve(img);
       img.onerror = () => reject(new Error('Image load failed'));
       img.src = url;

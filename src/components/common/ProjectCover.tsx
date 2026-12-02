@@ -67,7 +67,7 @@ export const ProjectCover: React.FC<ProjectCoverProps> = ({
         <img
           src={optimizedCoverSrc}
           alt={coverImageAlt || `${title} cover art`}
-          referrerPolicy="no-referrer"
+          referrerPolicy="strict-origin-when-cross-origin"
           onError={() => setHasError(true)}
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
           loading="lazy"

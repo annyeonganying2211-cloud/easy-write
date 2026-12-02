@@ -602,11 +602,20 @@ export async function uploadImageApi(params: UploadImageParams): Promise<UploadI
     throw new Error(data.error || 'Failed to upload image to ImageKit.');
   }
 
-  if (data.success && data.image && data.image.storageProvider === 'imagekit') {
-    return data.image;
+  if (
+    data.success &&
+    data.image &&
+    data.image.storageProvider === 'imagekit' &&
+    typeof data.image.url === 'string' &&
+    /^https:\/\//i.test(data.image.url.trim())
+  ) {
+    return {
+      ...data.image,
+      url: data.image.url.trim(),
+    };
   }
 
-  throw new Error('Image was not stored in ImageKit.io. Please check your ImageKit configuration.');
+  throw new Error('Image was not stored with a valid ImageKit HTTPS URL. Please check your ImageKit configuration.');
 }
 
 export async function deleteImageApi(imageId: string): Promise<boolean> {

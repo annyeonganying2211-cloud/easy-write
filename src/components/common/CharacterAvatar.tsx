@@ -73,7 +73,7 @@ export const CharacterAvatar: React.FC<CharacterAvatarProps> = ({
         <img
           src={optimizedAvatarSrc}
           alt={altText || `${name} illustration`}
-          referrerPolicy="no-referrer"
+          referrerPolicy="strict-origin-when-cross-origin"
           onError={() => setHasError(true)}
           className="w-full h-full object-cover"
           loading="lazy"

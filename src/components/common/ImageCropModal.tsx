@@ -28,6 +28,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [cropError, setCropError] = useState<string | null>(null);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const imgRef = useRef<HTMLImageElement | null>(null);
 
@@ -40,6 +41,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
       setZoom(1);
       setOffset({ x: 0, y: 0 });
       setNaturalSize(null);
+      setCropError(null);
     }
   }, [isOpen, imageSrc]);
 
@@ -118,7 +120,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
 
   const handleApply = () => {
     const img = imgRef.current;
-    if (!img) return;
+    if (!img || !img.complete || img.naturalWidth === 0 || !naturalSize) return;
 
     const targetWidth = outputWidth || 512;
     const targetHeight = outputHeight || Math.round(targetWidth / aspectRatio);
@@ -142,8 +144,16 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     ctx.fillRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(img, drawX, drawY, renderedWidth, renderedHeight);
 
-    const croppedBase64 = canvas.toDataURL('image/jpeg', 0.92);
-    onApplyCrop(croppedBase64);
+    try {
+      const croppedBase64 = canvas.toDataURL('image/jpeg', 0.92);
+      onApplyCrop(croppedBase64);
+    } catch {
+      setCropError(
+        language === 'id'
+          ? 'Gambar tidak dapat dipotong karena pembatasan lintas-origin. Pilih file baru dari perangkat Anda.'
+          : 'This image cannot be re-cropped due to cross-origin restrictions. Please select a file from your device.'
+      );
+    }
   };
 
   return (
@@ -214,13 +224,22 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
               src={imageSrc}
               alt="Crop preview"
               crossOrigin={imageSrc.startsWith('data:') ? undefined : 'anonymous'}
-              referrerPolicy="no-referrer"
+              referrerPolicy="strict-origin-when-cross-origin"
               onLoad={(e) => {
                 const target = e.currentTarget;
+                setCropError(null);
                 setNaturalSize({
                   width: target.naturalWidth,
                   height: target.naturalHeight,
                 });
+              }}
+              onError={() => {
+                setNaturalSize(null);
+                setCropError(
+                  language === 'id'
+                    ? 'Gagal memuat gambar untuk dipotong.'
+                    : 'Failed to load image for cropping.'
+                );
               }}
               className="max-w-none pointer-events-none transition-transform duration-75"
               style={{
@@ -261,6 +280,10 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
             </span>
           </div>
 
+          {cropError && (
+            <p className="text-xs text-rose-600 dark:text-rose-400">{cropError}</p>
+          )}
+
           <div className="flex items-center justify-between pt-1">
             <button
               type="button"
@@ -282,7 +305,8 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
               <button
                 type="button"
                 onClick={handleApply}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-lg hover:bg-neutral-800 shadow-xs"
+                disabled={!naturalSize || Boolean(cropError)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-lg hover:bg-neutral-800 shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>{language === 'id' ? 'Terapkan Potongan' : 'Apply Crop'}</span>

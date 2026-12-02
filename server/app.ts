@@ -47,16 +47,220 @@ const IMAGEKIT_UPLOAD_API = 'https://upload.imagekit.io/api/v1/files/upload';
 const IMAGEKIT_FILES_API = 'https://api.imagekit.io/v1/files';
 
 function getImageKitConfig() {
-  const urlEndpoint = (
-    process.env.IMAGEKIT_URL_ENDPOINT || 'https://ik.imagekit.io/easywrite'
-  )
+  const configuredUrlEndpoint = (process.env.IMAGEKIT_URL_ENDPOINT || '')
     .trim()
     .replace(/\/+$/, '');
+  const urlEndpoint = configuredUrlEndpoint || 'https://ik.imagekit.io/easywrite';
   const publicKey = (
     process.env.IMAGEKIT_PUBLIC_KEY || 'public_qStKm22RtawLmQJn0z9NU4DskEY='
   ).trim();
   const privateKey = (process.env.IMAGEKIT_PRIVATE_KEY || '').trim();
-  return { urlEndpoint, publicKey, privateKey };
+  return { urlEndpoint, configuredUrlEndpoint, publicKey, privateKey };
+}
+
+export function isSafePublicHttpsUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.')) return false;
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    // Reject raw IPv4 and IPv6 literals to block loopback/private/metadata addresses
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeUrlSummary(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '(invalid-url)';
+  }
+}
+
+export function buildImageKitEndpointUrl(urlEndpoint: string, filePath: string): string | null {
+  if (!isSafePublicHttpsUrl(urlEndpoint)) return null;
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) return null;
+  const cleanEndpoint = urlEndpoint.trim().replace(/\/+$/, '');
+  const normalizedPath = `/${filePath.trim().replace(/^\/+/, '')}`;
+  const candidate = `${cleanEndpoint}${normalizedPath}`;
+  return isSafePublicHttpsUrl(candidate) ? candidate : null;
+}
+
+export interface DeliveryProbeResult {
+  ok: boolean;
+  status: number;
+  contentType: string;
+  ikError: string;
+  timedOut: boolean;
+}
+
+export async function probeImageDeliveryUrl(
+  url: string,
+  timeoutMs = 2500
+): Promise<DeliveryProbeResult> {
+  if (!isSafePublicHttpsUrl(url)) {
+    return { ok: false, status: 0, contentType: '', ikError: 'invalid_url', timedOut: false };
+  }
+
+  const attemptProbe = async (method: 'HEAD' | 'GET'): Promise<DeliveryProbeResult> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: method === 'GET' ? { Range: 'bytes=0-0' } : undefined,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const ikError = (response.headers.get('ik-error') || '').trim();
+      const isImageContent = contentType.startsWith('image/');
+      const ok = (response.status === 200 || response.status === 206) && isImageContent;
+      if (method === 'GET' && response.body) {
+        try {
+          await response.body.cancel();
+        } catch {
+          // ignore body cancel error
+        }
+      }
+      return { ok, status: response.status, contentType, ikError, timedOut: false };
+    } catch (err: any) {
+      const timedOut = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+      return {
+        ok: false,
+        status: 0,
+        contentType: '',
+        ikError: timedOut ? 'timeout' : String(err?.message || 'network_error').slice(0, 120),
+        timedOut,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let result = await attemptProbe('HEAD');
+  if (result.status === 405 || result.status === 501) {
+    result = await attemptProbe('GET');
+  }
+  if (result.status === 404) {
+    // Allow brief CDN edge propagation right after upload
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    result = await attemptProbe('HEAD');
+    if (result.status === 405 || result.status === 501) {
+      result = await attemptProbe('GET');
+    }
+  }
+  return result;
+}
+
+export async function resolveVerifiedImageKitDeliveryUrl(params: {
+  returnedUrl: string;
+  filePath?: string;
+  configuredUrlEndpoint?: string;
+  probeFn?: (url: string) => Promise<DeliveryProbeResult>;
+}): Promise<{
+  ok: boolean;
+  deliveryUrl: string;
+  source:
+    | 'imagekit_url'
+    | 'imagekit_url_unverified_timeout'
+    | 'configured_endpoint'
+    | 'imagekit_url_fallback'
+    | 'imagekit_url_failed'
+    | 'both_failed';
+  probe: DeliveryProbeResult;
+  endpointProbe?: DeliveryProbeResult;
+}> {
+  const probeFn = params.probeFn || probeImageDeliveryUrl;
+  const returnedUrl = params.returnedUrl.trim();
+  const endpointCandidate =
+    params.configuredUrlEndpoint && params.filePath
+      ? buildImageKitEndpointUrl(params.configuredUrlEndpoint, params.filePath)
+      : null;
+
+  const normalizedReturned = returnedUrl.replace(/\/+$/, '');
+  const normalizedCandidate = endpointCandidate ? endpointCandidate.replace(/\/+$/, '') : '';
+  const hasDistinctCandidate = Boolean(
+    endpointCandidate && normalizedCandidate !== normalizedReturned
+  );
+
+  if (hasDistinctCandidate && endpointCandidate) {
+    const endpointProbe = await probeFn(endpointCandidate);
+    if (endpointProbe.ok) {
+      return {
+        ok: true,
+        deliveryUrl: endpointCandidate,
+        source: 'configured_endpoint',
+        probe: endpointProbe,
+      };
+    }
+
+    const returnedProbe = await probeFn(returnedUrl);
+    if (returnedProbe.ok || returnedProbe.timedOut) {
+      console.warn('[image-upload] Configured IMAGEKIT_URL_ENDPOINT did not serve image; using ImageKit canonical URL instead.', {
+        endpointUrl: safeUrlSummary(endpointCandidate),
+        endpointStatus: endpointProbe.status,
+        endpointIkError: endpointProbe.ikError,
+        canonicalUrl: safeUrlSummary(returnedUrl),
+        canonicalStatus: returnedProbe.status,
+      });
+      return {
+        ok: true,
+        deliveryUrl: returnedUrl,
+        source: 'imagekit_url_fallback',
+        probe: returnedProbe,
+        endpointProbe,
+      };
+    }
+
+    return {
+      ok: false,
+      deliveryUrl: returnedUrl,
+      source: 'both_failed',
+      probe: returnedProbe,
+      endpointProbe,
+    };
+  }
+
+  const returnedProbe = await probeFn(returnedUrl);
+  if (returnedProbe.ok) {
+    return {
+      ok: true,
+      deliveryUrl: returnedUrl,
+      source: 'imagekit_url',
+      probe: returnedProbe,
+    };
+  }
+  if (returnedProbe.timedOut) {
+    return {
+      ok: true,
+      deliveryUrl: returnedUrl,
+      source: 'imagekit_url_unverified_timeout',
+      probe: returnedProbe,
+    };
+  }
+  return {
+    ok: false,
+    deliveryUrl: returnedUrl,
+    source: 'imagekit_url_failed',
+    probe: returnedProbe,
+  };
 }
 
 const MAX_ACTIVITIES_PER_USER = 150;
@@ -1424,7 +1628,10 @@ app.post(
         return res.status(400).json({ success: false, error: 'Image data is required.' });
       }
 
-      const cleanBase64 = dataBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, '');
+      const cleanBase64 = dataBase64
+        .trim()
+        .replace(/^data:image\/[a-zA-Z0-9.+-]+(?:;[^;,]+)*;base64,/i, '')
+        .replace(/\s+/g, '');
       const buffer = Buffer.from(cleanBase64, 'base64');
 
       const MAX_SIZE_BYTES = 10 * 1024 * 1024;
@@ -1475,7 +1682,10 @@ app.post(
           ? altText.trim().slice(0, 300)
           : safeFileName;
 
-      const { privateKey: activePrivateKey, urlEndpoint: activeUrlEndpoint } = getImageKitConfig();
+      const {
+        privateKey: activePrivateKey,
+        configuredUrlEndpoint,
+      } = getImageKitConfig();
       if (!activePrivateKey) {
         return res.status(503).json({
           success: false,
@@ -1490,6 +1700,7 @@ app.post(
       formData.append('fileName', safeFileName);
       formData.append('folder', getImageKitFolder(entityType));
       formData.append('useUniqueFileName', 'true');
+      formData.append('isPrivateFile', 'false');
       formData.append(
         'tags',
         entityType === 'project_cover'
@@ -1511,29 +1722,73 @@ app.post(
       const ikJson = (await ikResponse.json().catch(() => ({}))) as {
         fileId?: string;
         url?: string;
+        filePath?: string;
+        fileType?: string;
         name?: string;
         size?: number;
         message?: string;
       };
 
-      if (!ikResponse.ok || !ikJson.fileId || !ikJson.url) {
-        console.error('ImageKit upload rejected:', ikResponse.status, ikJson.message || 'Unknown error');
+      if (!ikResponse.ok || !ikJson.fileId || !ikJson.url || !isSafePublicHttpsUrl(ikJson.url)) {
+        console.error('[image-upload] ImageKit upload rejected:', {
+          status: ikResponse.status,
+          hasFileId: Boolean(ikJson.fileId),
+          hasValidUrl: Boolean(ikJson.url && isSafePublicHttpsUrl(ikJson.url)),
+          message: ikJson.message || 'Unknown error',
+        });
         return res.status(502).json({
           success: false,
           error: ikJson.message || 'ImageKit upload failed. Please check your ImageKit configuration.',
         });
       }
 
-      let deliveryUrl = ikJson.url;
-      try {
-        const parsedReturned = new URL(ikJson.url);
-        const parsedEndpoint = new URL(activeUrlEndpoint);
-        if (parsedReturned.origin !== parsedEndpoint.origin) {
-          deliveryUrl = `${activeUrlEndpoint}${parsedReturned.pathname}`;
-        }
-      } catch {
-        // keep ikJson.url
+      if (ikJson.fileType && ikJson.fileType !== 'image') {
+        console.error('[image-upload] ImageKit stored non-image fileType:', {
+          fileId: ikJson.fileId,
+          fileType: ikJson.fileType,
+          mimeType: normalizedMime,
+        });
+        return res.status(502).json({
+          success: false,
+          error: 'ImageKit did not recognize the uploaded file as a valid image.',
+        });
       }
+
+      const resolvedDelivery = await resolveVerifiedImageKitDeliveryUrl({
+        returnedUrl: ikJson.url,
+        filePath: ikJson.filePath,
+        configuredUrlEndpoint,
+      });
+
+      console.info('[image-upload] ImageKit upload processed:', {
+        entityType: typeof entityType === 'string' ? entityType : '',
+        fileId: ikJson.fileId,
+        fileType: ikJson.fileType || 'image',
+        mimeType: normalizedMime,
+        sizeBytes: ikJson.size || buffer.length,
+        filePath: ikJson.filePath || '',
+        returnedUrl: safeUrlSummary(ikJson.url),
+        deliveryUrl: safeUrlSummary(resolvedDelivery.deliveryUrl),
+        resolutionSource: resolvedDelivery.source,
+        probeOk: resolvedDelivery.ok,
+        probeStatus: resolvedDelivery.probe.status,
+        probeContentType: resolvedDelivery.probe.contentType,
+        probeIkError: resolvedDelivery.probe.ikError,
+      });
+
+      if (!resolvedDelivery.ok) {
+        const detail = resolvedDelivery.probe.ikError
+          ? ` (${resolvedDelivery.probe.ikError})`
+          : resolvedDelivery.probe.status
+          ? ` (HTTP ${resolvedDelivery.probe.status})`
+          : '';
+        return res.status(502).json({
+          success: false,
+          error: `Image uploaded to ImageKit, but its public delivery URL could not be loaded${detail}. Verify your ImageKit URL endpoint and Media Library public access settings.`,
+        });
+      }
+
+      const deliveryUrl = resolvedDelivery.deliveryUrl;
 
       const nowIso = new Date().toISOString();
       await executeD1(

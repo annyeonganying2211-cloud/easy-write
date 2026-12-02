@@ -328,7 +328,7 @@ export const DashboardView: React.FC = () => {
                           format: 'auto',
                         })}
                         alt={project.title}
-                        referrerPolicy="no-referrer"
+                        referrerPolicy="strict-origin-when-cross-origin"
                         className="w-10 aspect-[16/25] object-cover rounded shadow-xs shrink-0"
                       />
                     ) : (

@@ -965,7 +965,7 @@ export const ExportModal: React.FC = () => {
                     <img
                       src={projectToExport.coverImage}
                       alt={projectToExport.coverImageAlt || projectToExport.title}
-                      referrerPolicy="no-referrer"
+                      referrerPolicy="strict-origin-when-cross-origin"
                       style={
                         {
                           '--print-cover-width': `${Math.round(
