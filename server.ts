@@ -36,7 +36,7 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // ImageKit.io configuration (private key strictly from server-side process.env)
 const IMAGEKIT_URL_ENDPOINT = (
@@ -186,11 +186,13 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     await ensureD1Schema();
     res.json({
       success: true,
+      authMode: 'development',
       database: getDatabaseProviderInfo(),
     });
   } catch (err: any) {
     res.status(503).json({
       success: false,
+      authMode: 'development',
       error: err?.message || 'Database health check failed',
       database: getDatabaseProviderInfo(),
     });
@@ -198,8 +200,37 @@ app.get('/api/health', async (_req: Request, res: Response) => {
 });
 
 // ============================================================================
-// Authentication Session & Risk Management Endpoints
+// Server-Side Identity, Session & Risk Management Endpoints
 // ============================================================================
+
+app.get(
+  '/api/auth/me',
+  authRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      await ensureUserRow(req);
+      res.json({
+        success: true,
+        data: {
+          uid: user.uid,
+          email: user.email,
+          displayName: user.displayName,
+          photoURL: user.photoUrl || null,
+          emailVerified: user.emailVerified,
+          authMode: user.authMode,
+        },
+      });
+    } catch (err: any) {
+      console.error('Failed to resolve current identity:', err);
+      res.status(500).json({
+        success: false,
+        error: 'Failed to resolve workspace identity.',
+      });
+    }
+  }
+);
 
 app.post(
   '/api/auth/session',
@@ -234,6 +265,14 @@ app.post(
           risk,
           activeSessionCount: activeSessions.length,
           database: getDatabaseProviderInfo(),
+          user: {
+            uid: user.uid,
+            email: user.email,
+            displayName: user.displayName,
+            photoURL: user.photoUrl || null,
+            emailVerified: user.emailVerified,
+            authMode: user.authMode,
+          },
         },
       });
     } catch (err: any) {
@@ -1411,6 +1450,9 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`easywrite server running on http://0.0.0.0:${PORT}`);
+    console.warn(
+      '[easywrite] Running in DEVELOPMENT-ONLY server-side identity mode (no end-user authentication). Do not expose publicly as a multi-user production app without enabling authentication.'
+    );
   });
 }
 

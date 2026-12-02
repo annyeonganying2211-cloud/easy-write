@@ -37,7 +37,7 @@ export class ErrorBoundary extends React.Component<
         parsedMessage = `${parsed.error} (${parsed.operationType || 'operation'} on ${parsed.path || 'database'})`;
       }
     } catch {
-      // Not JSON-formatted FirestoreErrorInfo
+      // Not JSON-formatted database error payload
     }
 
     const lower = parsedMessage.toLowerCase();
@@ -92,14 +92,14 @@ export class ErrorBoundary extends React.Component<
                     : 'Something went wrong'}
                 </h2>
                 <p className="text-xs text-neutral-500">
-                  Your saved projects remain safe in Firebase.
+                  Your saved projects remain safe in Cloudflare D1.
                 </p>
               </div>
             </div>
 
             <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed bg-neutral-50 dark:bg-neutral-800/60 p-3 rounded-lg border border-neutral-200/70 dark:border-neutral-700/70 break-words">
               {this.state.isQuotaError
-                ? 'Daily Firestore free-tier quota has been reached. Quota resets automatically the next day.'
+                ? 'Cloudflare D1 database quota has been reached. Please check your Cloudflare D1 dashboard or try again later.'
                 : this.state.errorMessage}
             </p>
 

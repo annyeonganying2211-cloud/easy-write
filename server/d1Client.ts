@@ -66,10 +66,14 @@ let schemaInitPromise: Promise<void> | null = null;
 
 function getLocalSqlite(): DatabaseSync {
   if (!localDbInstance) {
-    if (!fs.existsSync(LOCAL_SQLITE_DIR)) {
-      fs.mkdirSync(LOCAL_SQLITE_DIR, { recursive: true });
+    const dbPath = (process.env.EASYWRITE_SQLITE_PATH || LOCAL_SQLITE_PATH).trim();
+    if (dbPath !== ':memory:') {
+      const dir = path.dirname(dbPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
     }
-    localDbInstance = new DatabaseSync(LOCAL_SQLITE_PATH);
+    localDbInstance = new DatabaseSync(dbPath);
     localDbInstance.exec('PRAGMA journal_mode = WAL;');
     localDbInstance.exec('PRAGMA foreign_keys = ON;');
   }

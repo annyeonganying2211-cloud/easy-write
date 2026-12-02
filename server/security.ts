@@ -1,29 +1,23 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
 import { Request, Response, NextFunction } from 'express';
 import { executeD1, queryD1, queryOneD1 } from './d1Client';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT_DIR = path.resolve(__dirname, '..');
 
 // Privacy-preserving hashing pepper (env override or random per-boot in-memory key)
 const FINGERPRINT_PEPPER =
   process.env.SESSION_FINGERPRINT_PEPPER || crypto.randomBytes(32).toString('hex');
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max session lifetime
-const TOKEN_CACHE_TTL_MS = 3 * 60 * 1000; // 3-minute verified token cache
 
 export type RiskLevel = 'low' | 'medium' | 'high';
+export type AuthMode = 'development';
 
-export interface VerifiedFirebaseUser {
+export interface AppUserIdentity {
   uid: string;
   email: string;
   emailVerified: boolean;
   displayName: string;
   photoUrl: string;
+  authMode: AuthMode;
   authTime: number;
 }
 
@@ -61,85 +55,40 @@ export interface LoginRiskAssessment {
   isNewNetwork: boolean;
 }
 
-// Load Firebase web API key for server-side ID token verification
-let firebaseWebApiKey = '';
-try {
-  const fbConfigPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
-  if (fs.existsSync(fbConfigPath)) {
-    const fbConfig = JSON.parse(fs.readFileSync(fbConfigPath, 'utf-8'));
-    if (typeof fbConfig.apiKey === 'string') {
-      firebaseWebApiKey = fbConfig.apiKey;
-    }
-  }
-} catch (err) {
-  console.warn('Could not read firebase-applet-config.json:', err);
+/**
+ * DEVELOPMENT-ONLY SERVER-SIDE IDENTITY RESOLVER
+ *
+ * Security invariants:
+ * 1. Owner identity is ALWAYS resolved on the server from server-controlled environment variables.
+ * 2. Arbitrary owner IDs from frontend headers, query strings, or request bodies are NEVER trusted.
+ * 3. Every database read/write still enforces `owner_uid = req.authUser.uid`.
+ * 4. Do NOT expose this unauthenticated development mode publicly as a production multi-user app.
+ * 5. Extensible seam: replace `resolveRequestIdentity` when plugging in a future auth provider.
+ */
+const DEFAULT_DEV_OWNER_UID = 'easywrite-dev-owner';
+const DEFAULT_DEV_USER_EMAIL = 'dev@easywrite.local';
+const DEFAULT_DEV_USER_NAME = 'EasyWrite Author';
+
+export function resolveDevelopmentIdentity(): AppUserIdentity {
+  const rawUid = (process.env.DEV_OWNER_UID || '').trim();
+  const uid = /^[a-zA-Z0-9_\-]{3,128}$/.test(rawUid) ? rawUid : DEFAULT_DEV_OWNER_UID;
+  const email = (process.env.DEV_USER_EMAIL || DEFAULT_DEV_USER_EMAIL).trim() || DEFAULT_DEV_USER_EMAIL;
+  const displayName =
+    (process.env.DEV_USER_NAME || DEFAULT_DEV_USER_NAME).trim() || DEFAULT_DEV_USER_NAME;
+
+  return {
+    uid,
+    email,
+    emailVerified: true,
+    displayName,
+    photoUrl: '',
+    authMode: 'development',
+    authTime: Date.now(),
+  };
 }
 
-const verifiedTokenCache = new Map<
-  string,
-  { user: VerifiedFirebaseUser; expiresAt: number }
->();
-
-export async function verifyFirebaseUser(req: Request): Promise<VerifiedFirebaseUser | null> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const idToken = authHeader.slice('Bearer '.length).trim();
-  if (!idToken || idToken.length > 8192) return null;
-
-  const cacheKey = crypto.createHash('sha256').update(idToken).digest('hex');
-  const cached = verifiedTokenCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.user;
-  }
-
-  if (!firebaseWebApiKey) return null;
-
-  try {
-    const resp = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
-        firebaseWebApiKey
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-        signal: AbortSignal.timeout(10000),
-      }
-    );
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as {
-      users?: Array<{
-        localId?: string;
-        email?: string;
-        emailVerified?: boolean;
-        displayName?: string;
-        photoUrl?: string;
-        lastLoginAt?: string;
-      }>;
-    };
-    const u = data?.users?.[0];
-    if (!u?.localId || typeof u.localId !== 'string') return null;
-
-    const verifiedUser: VerifiedFirebaseUser = {
-      uid: u.localId,
-      email: typeof u.email === 'string' ? u.email : '',
-      emailVerified: Boolean(u.emailVerified),
-      displayName: typeof u.displayName === 'string' ? u.displayName : '',
-      photoUrl: typeof u.photoUrl === 'string' ? u.photoUrl : '',
-      authTime: u.lastLoginAt ? Number(u.lastLoginAt) || Date.now() : Date.now(),
-    };
-
-    if (verifiedTokenCache.size > 500) {
-      verifiedTokenCache.clear();
-    }
-    verifiedTokenCache.set(cacheKey, {
-      user: verifiedUser,
-      expiresAt: Date.now() + TOKEN_CACHE_TTL_MS,
-    });
-    return verifiedUser;
-  } catch {
-    return null;
-  }
+export async function resolveRequestIdentity(_req: Request): Promise<AppUserIdentity | null> {
+  return resolveDevelopmentIdentity();
 }
 
 export function extractClientIp(req: Request): string {
@@ -275,14 +224,30 @@ export function sameOriginGuardMiddleware(req: Request, res: Response, next: Nex
   const origin = req.headers.origin;
   if (!origin) return next();
 
+  const allowedHosts = new Set<string>();
   const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)
     ?.split(',')[0]
     ?.trim();
-  const host = forwardedHost || req.headers.host;
+  if (forwardedHost) allowedHosts.add(forwardedHost);
+  if (req.headers.host) allowedHosts.add(req.headers.host);
+
+  const configuredOrigins = [
+    process.env.APP_URL,
+    process.env.RENDER_EXTERNAL_URL,
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ];
+  for (const candidate of configuredOrigins) {
+    if (!candidate || !candidate.trim()) continue;
+    try {
+      allowedHosts.add(new URL(candidate.trim()).host);
+    } catch {
+      // ignore invalid URL entry
+    }
+  }
 
   try {
     const originHost = new URL(origin).host;
-    if (host && originHost !== host) {
+    if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
       return res.status(403).json({
         success: false,
         code: 'origin_mismatch',
@@ -345,7 +310,7 @@ export async function recordSecurityAuditEvent(params: {
 }
 
 export async function assessLoginRisk(params: {
-  user: VerifiedFirebaseUser;
+  user: AppUserIdentity;
   deviceHash: string;
   ipHash: string;
 }): Promise<LoginRiskAssessment> {
@@ -420,7 +385,7 @@ export async function assessLoginRisk(params: {
 }
 
 export async function createOrRefreshUserSession(params: {
-  user: VerifiedFirebaseUser;
+  user: AppUserIdentity;
   req: Request;
   existingSessionId?: string | null;
 }): Promise<{
@@ -623,9 +588,9 @@ export async function revokeOtherUserSessions(
   return res.changes;
 }
 
-// Express middleware enforcing verified Firebase auth + non-revoked session check
+// Express middleware enforcing server-side identity resolution + non-revoked session check
 export interface AuthenticatedRequest extends Request {
-  authUser?: VerifiedFirebaseUser;
+  authUser?: AppUserIdentity;
   authSessionId?: string | null;
 }
 
@@ -634,12 +599,12 @@ export async function requireAuthenticatedUser(
   res: Response,
   next: NextFunction
 ) {
-  const user = await verifyFirebaseUser(req);
+  const user = await resolveRequestIdentity(req);
   if (!user) {
     return res.status(401).json({
       success: false,
       code: 'auth_required',
-      error: 'Authentication required. Please sign in again.',
+      error: 'Authentication required.',
     });
   }
 
@@ -648,7 +613,7 @@ export async function requireAuthenticatedUser(
     return res.status(401).json({
       success: false,
       code: 'session_revoked',
-      error: 'This session has been revoked or expired. Please sign in again.',
+      error: 'This session has been revoked or expired. Please refresh the application.',
     });
   }
 

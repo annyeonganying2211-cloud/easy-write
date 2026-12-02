@@ -283,6 +283,15 @@ export interface LoginRiskInfo {
   isNewNetwork: boolean;
 }
 
+export interface AppUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string | null;
+  emailVerified: boolean;
+  authMode: 'development';
+}
+
 export interface SecuritySessionInfo {
   sessionId: string;
   deviceLabel: string;
@@ -293,6 +302,7 @@ export interface SecuritySessionInfo {
   risk: LoginRiskInfo;
   activeSessionCount: number;
   database: DatabaseProviderInfo;
+  user?: AppUser;
 }
 
 export interface ActiveSessionItem {

@@ -57,7 +57,7 @@ export const AutoInputModal: React.FC = () => {
     }
   }, [language, isAutoInputOpen, input, projects, activeProjectId, appliedActivityId]);
 
-  // Live or on-change parsing against live Firestore projects
+  // Live or on-change parsing against live Cloudflare D1 projects
   const handleParse = async (textToParse: string) => {
     if (!textToParse.trim()) {
       setParsedResult(null);

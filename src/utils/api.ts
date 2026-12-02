@@ -7,9 +7,9 @@ import {
   SecuritySessionInfo,
   SecurityOverviewData,
   DatabaseProviderInfo,
+  AppUser,
 } from '../types';
 import { initialProjects, initialActivities, defaultUserSettings } from './seedData';
-import { auth } from '../firebase';
 
 const LOCAL_STORAGE_KEY_PROJECTS = 'easywrite_projects_v1';
 const LOCAL_STORAGE_KEY_ACTIVITIES = 'easywrite_activities_v1';
@@ -154,19 +154,10 @@ export function clearUserLocalFallbackProjects(uid?: string): void {
   }
 }
 
-async function getAuthenticatedHeaders(
-  extra?: Record<string, string>,
-  forceRefreshToken = false
-): Promise<Record<string, string>> {
+function getAuthenticatedHeaders(
+  extra?: Record<string, string>
+): Record<string, string> {
   const headers: Record<string, string> = { ...(extra || {}) };
-  try {
-    const token = await auth.currentUser?.getIdToken(forceRefreshToken);
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-  } catch {
-    // Server will enforce auth cleanly
-  }
   if (activeSecuritySessionId) {
     headers['X-Session-Id'] = activeSecuritySessionId;
   }
@@ -178,7 +169,7 @@ async function authFetch(
   init: RequestInit = {},
   extraHeaders?: Record<string, string>
 ): Promise<Response> {
-  const headers = await getAuthenticatedHeaders(extraHeaders, false);
+  const headers = getAuthenticatedHeaders(extraHeaders);
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -202,6 +193,13 @@ async function authFetch(
 // ============================================================================
 // Security Session & Risk Management APIs (Cloudflare D1)
 // ============================================================================
+
+export async function fetchCurrentIdentityApi(): Promise<AppUser | null> {
+  const res = await authFetch('/api/auth/me');
+  if (!res.ok) return null;
+  const json = await res.json().catch(() => ({}));
+  return json?.success && json?.data ? (json.data as AppUser) : null;
+}
 
 export async function establishSecuritySessionApi(): Promise<SecuritySessionInfo | null> {
   const res = await authFetch(

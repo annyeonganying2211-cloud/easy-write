@@ -8,8 +8,7 @@ import { NewProjectModal } from './components/projects/NewProjectModal';
 import { AutoInputModal } from './components/auto-input/AutoInputModal';
 import { ExportModal } from './components/export/ExportModal';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
-import { AuthGate } from './components/auth/AuthGate';
-import { Feather, ShieldAlert, X } from 'lucide-react';
+import { Feather, RefreshCw, ShieldAlert, X } from 'lucide-react';
 
 import { DashboardView } from './components/dashboard/DashboardView';
 import { ProjectListView } from './components/projects/ProjectListView';
@@ -20,9 +19,11 @@ import { GlobalSettingsView } from './components/settings/GlobalSettingsView';
 
 const MainLayout: React.FC = () => {
   const {
-    firebaseUser,
+    authUser,
     authReady,
     isDataLoading,
+    bootstrapError,
+    retryBootstrap,
     activePage,
     setActivePage,
     setActiveProjectId,
@@ -45,7 +46,7 @@ const MainLayout: React.FC = () => {
 
   // Global Keyboard Shortcuts
   useEffect(() => {
-    if (!firebaseUser) return;
+    if (!authUser) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -105,7 +106,7 @@ const MainLayout: React.FC = () => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
-    firebaseUser,
+    authUser,
     isSearchOpen,
     isAutoInputOpen,
     isExportOpen,
@@ -119,7 +120,7 @@ const MainLayout: React.FC = () => {
     setActiveProjectId,
   ]);
 
-  if (!authReady || (firebaseUser && isDataLoading)) {
+  if (!authReady || (authUser && isDataLoading)) {
     return (
       <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 flex flex-col items-center justify-center p-6 text-neutral-600 dark:text-neutral-400">
         <div className="w-10 h-10 rounded-xl bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 flex items-center justify-center shadow-sm mb-3 animate-pulse">
@@ -128,8 +129,8 @@ const MainLayout: React.FC = () => {
         <p className="text-xs font-medium tracking-wide">
           {!authReady
             ? language === 'id'
-              ? 'Memverifikasi sesi aman easywrite...'
-              : 'Verifying secure easywrite session...'
+              ? 'Menghubungkan ke ruang kerja easywrite...'
+              : 'Connecting to easywrite workspace...'
             : language === 'id'
             ? 'Memuat ruang kerja Anda dari Cloudflare D1...'
             : 'Loading your workspace from Cloudflare D1...'}
@@ -138,8 +139,37 @@ const MainLayout: React.FC = () => {
     );
   }
 
-  if (!firebaseUser) {
-    return <AuthGate />;
+  if (!authUser) {
+    return (
+      <div className="min-h-screen bg-neutral-50 dark:bg-neutral-950 flex items-center justify-center p-6">
+        <div className="max-w-md w-full p-6 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-sm space-y-4 text-center">
+          <div className="w-10 h-10 rounded-xl bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 flex items-center justify-center mx-auto">
+            <Feather className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
+              {language === 'id'
+                ? 'Tidak dapat memuat ruang kerja'
+                : 'Unable to load workspace'}
+            </h2>
+            <p className="text-xs text-neutral-500 leading-relaxed">
+              {bootstrapError ||
+                (language === 'id'
+                  ? 'Server backend EasyWrite belum merespons. Periksa koneksi Anda lalu coba lagi.'
+                  : 'The EasyWrite backend server did not respond. Please check your connection and try again.')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void retryBootstrap()}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 hover:opacity-90 transition-opacity"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>{language === 'id' ? 'Coba Lagi' : 'Retry'}</span>
+          </button>
+        </div>
+      </div>
+    );
   }
 
   const showRiskBanner =

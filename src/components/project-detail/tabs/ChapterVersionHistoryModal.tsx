@@ -140,7 +140,7 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
   onClose,
 }) => {
   const {
-    firebaseUser,
+    authUser,
     snapshots: allSnapshots,
     createChapterSnapshot,
     restoreChapterSnapshot,
@@ -150,7 +150,7 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
   } = useApp();
 
   const snapshots = useMemo<ChapterSnapshot[]>(() => {
-    if (!firebaseUser) return [];
+    if (!authUser) return [];
     return allSnapshots
       .filter((s) => s.projectId === projectId && s.chapterId === chapter.id)
       .sort(
@@ -158,7 +158,7 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
           Date.parse(b.savedAt || b.createdAt || '') -
           Date.parse(a.savedAt || a.createdAt || '')
       );
-  }, [firebaseUser, allSnapshots, projectId, chapter.id]);
+  }, [authUser, allSnapshots, projectId, chapter.id]);
 
   const isLoading = false;
   const [selectedId, setSelectedId] = useState<string | null>(null);

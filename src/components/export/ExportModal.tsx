@@ -375,8 +375,8 @@ export const ExportModal: React.FC = () => {
       if (success) {
         showToast(
           language === 'id'
-            ? 'Cadangan berhasil dipulihkan dan disinkronkan ke Firebase!'
-            : 'Backup restored and synced to Firebase!',
+            ? 'Cadangan berhasil dipulihkan dan disinkronkan ke Cloudflare D1!'
+            : 'Backup restored and synced to Cloudflare D1!',
           'success'
         );
       } else {

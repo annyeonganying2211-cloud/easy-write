@@ -7,7 +7,6 @@ import React, {
   useMemo,
   useRef,
 } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Project,
   Activity,
@@ -29,12 +28,8 @@ import {
   SecuritySessionInfo,
   SecurityOverviewData,
   DatabaseProviderInfo,
+  AppUser,
 } from '../types';
-import {
-  auth,
-  signInWithGoogle as firebaseSignInWithGoogle,
-  signOutUser,
-} from '../firebase';
 import {
   generateStableId,
   getLocalSettings,
@@ -44,6 +39,7 @@ import {
   clearLocalWorkspaceCache,
   setActiveSecuritySessionId,
   setOnSessionRevokedHandler,
+  fetchCurrentIdentityApi,
   establishSecuritySessionApi,
   logoutSecuritySessionApi,
   fetchSecurityOverviewApi,
@@ -106,14 +102,15 @@ const MAX_ACTIVITIES = 150;
 const DEFAULT_IDLE_TIMEOUT_MINUTES = 30;
 
 interface AppContextType {
-  // Auth & Cloudflare D1 Persistence State
-  firebaseUser: User | null;
+  // Workspace Identity & Cloudflare D1 Persistence State
+  authUser: AppUser | null;
   authReady: boolean;
   isDataLoading: boolean;
+  bootstrapError: string | null;
+  retryBootstrap: () => Promise<void>;
   saveStatus: SaveStatus;
   saveError: string | null;
   retryLastSave: () => Promise<void>;
-  signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
   databaseInfo: DatabaseProviderInfo | null;
 
@@ -307,10 +304,14 @@ function sortProjectsByUpdated(list: Project[]): Project[] {
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authUser, setAuthUser] = useState<AppUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [isDataLoading, setIsDataLoading] = useState(false);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [databaseInfo, setDatabaseInfo] = useState<DatabaseProviderInfo | null>(null);
+
+  const authUserRef = useRef<AppUser | null>(authUser);
+  authUserRef.current = authUser;
 
   // Security & Risk Management State
   const [securitySession, setSecuritySession] = useState<SecuritySessionInfo | null>(null);
@@ -513,7 +514,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // =========================================================================
 
   const refreshSecurityOverview = useCallback(async () => {
-    if (!auth.currentUser) return;
+    if (!authUserRef.current) return;
     setIsLoadingSecurity(true);
     try {
       const overview = await fetchSecurityOverviewApi();
@@ -532,20 +533,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         clearTimeout(entry.timer);
       });
       draftWordLogQueueRef.current = {};
-      recordedLoginKeyRef.current = null;
-      recordedWorkKeyRef.current = null;
 
-      if (reason !== 'session_revoked' && auth.currentUser) {
+      if (reason !== 'session_revoked' && authUserRef.current) {
         await logoutSecuritySessionApi(reason);
       } else {
         setActiveSecuritySessionId(null);
       }
 
+      // In development-only mode (no login gate), re-establish a fresh server session
+      // instead of stranding the workspace without an active identity.
+      if (authUserRef.current?.authMode === 'development') {
+        const refreshedSession = await establishSecuritySessionApi().catch(() => null);
+        if (refreshedSession) {
+          setSecuritySession(refreshedSession);
+          setDatabaseInfo(refreshedSession.database);
+          void refreshSecurityOverview();
+        }
+        if (reason === 'session_revoked') {
+          showToast(
+            languageRef.current === 'id'
+              ? 'Sesi sebelumnya telah dicabut. Sesi pengembangan baru telah dibuat.'
+              : 'Previous session was revoked. A fresh development session was started.',
+            'info'
+          );
+        }
+        return;
+      }
+
+      recordedLoginKeyRef.current = null;
+      recordedWorkKeyRef.current = null;
+
       // Wipe sensitive cached manuscript data from browser storage on sign-out
       clearLocalWorkspaceCache();
       clearUserLocalFallbackProjects();
 
-      await signOutUser();
+      authUserRef.current = null;
+      setAuthUser(null);
       setActivePage('dashboard');
       setActiveProjectId(null);
       setActiveProjectTab('overview');
@@ -575,7 +598,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       }
     },
-    [showToast]
+    [refreshSecurityOverview, showToast]
   );
 
   const signOut = useCallback(async () => {
@@ -590,9 +613,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => setOnSessionRevokedHandler(null);
   }, [performSecureSignOut]);
 
-  // Idle session auto-lock timer
+  // Idle session auto-lock timer (inactive in development-only mode where no login gate exists)
   useEffect(() => {
-    if (!firebaseUser) return;
+    if (!authUser || authUser.authMode === 'development') return;
     const timeoutMin =
       typeof settings.idleTimeoutMinutes === 'number'
         ? settings.idleTimeoutMinutes
@@ -622,7 +645,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.clearTimeout(timer);
       events.forEach((evt) => window.removeEventListener(evt, resetIdleTimer));
     };
-  }, [firebaseUser, settings.idleTimeoutMinutes, performSecureSignOut]);
+  }, [authUser, settings.idleTimeoutMinutes, performSecureSignOut]);
 
   const dismissRiskAlert = useCallback(() => {
     setRiskAlertDismissed(true);
@@ -658,10 +681,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [refreshSecurityOverview, showToast]);
 
   // =========================================================================
-  // Auth Bootstrap -> Register Secure Session & Load Workspace from Cloudflare D1
+  // Server Identity Bootstrap -> Register Session & Load Workspace from Cloudflare D1
   // =========================================================================
 
-  const reloadWorkspaceFromD1 = useCallback(async (user: User) => {
+  const reloadWorkspaceFromD1 = useCallback(async (user: AppUser) => {
     const ws = await fetchWorkspaceD1Api();
     setDatabaseInfo(ws.database);
 
@@ -720,74 +743,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSaveError(null);
   }, []);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
+  const bootstrapWorkspace = useCallback(async () => {
+    setIsDataLoading(true);
+    setBootstrapError(null);
+    setRiskAlertDismissed(false);
 
-      if (!user) {
-        setProjects([]);
-        setActivities([]);
-        setSnapshots([]);
-        setSecuritySession(null);
-        setSecurityOverview(null);
-        setRiskAlertDismissed(false);
-        setActiveProjectId(null);
-        setSelectedCharacterId(null);
-        setSelectedChapterId(null);
-        setSaveStatus('idle');
-        setSaveError(null);
-        setIsDataLoading(false);
-        recordedLoginKeyRef.current = null;
-        recordedWorkKeyRef.current = null;
-        return;
+    try {
+      // 1. Register session & resolve server-side development identity
+      const sessionInfo = await establishSecuritySessionApi();
+      const resolvedUser = sessionInfo?.user || (await fetchCurrentIdentityApi());
+
+      if (!resolvedUser) {
+        throw new Error(
+          languageRef.current === 'id'
+            ? 'Gagal terhubung ke server EasyWrite.'
+            : 'Unable to connect to the EasyWrite server.'
+        );
       }
 
-      setIsDataLoading(true);
-      setRiskAlertDismissed(false);
+      authUserRef.current = resolvedUser;
+      setAuthUser(resolvedUser);
+      setAuthReady(true);
 
-      void (async () => {
-        try {
-          // 1. Register verified session & evaluate login risk in Cloudflare D1
-          const sessionInfo = await establishSecuritySessionApi();
-          if (sessionInfo) {
-            setSecuritySession(sessionInfo);
-            setDatabaseInfo(sessionInfo.database);
-          }
+      if (sessionInfo) {
+        setSecuritySession(sessionInfo);
+        setDatabaseInfo(sessionInfo.database);
+      }
 
-          // 2. Load per-user workspace from Cloudflare D1
-          await reloadWorkspaceFromD1(user);
+      // 2. Load workspace from Cloudflare D1
+      await reloadWorkspaceFromD1(resolvedUser);
 
-          // 3. Load security overview (active sessions + audit log) in background
-          void refreshSecurityOverview();
-        } catch (err: any) {
-          console.error('Workspace bootstrap failed:', err);
-          setSaveStatus('error');
-          setSaveError(
-            err?.message ||
-              (languageRef.current === 'id'
-                ? 'Gagal memuat ruang kerja dari server.'
-                : 'Failed to load workspace from server.')
-          );
-          showToast(
-            languageRef.current === 'id'
-              ? 'Gagal memuat ruang kerja dari database. Silakan muat ulang.'
-              : 'Unable to load your workspace from database. Please refresh.',
-            'warning'
-          );
-        } finally {
-          setIsDataLoading(false);
-        }
-      })();
-    });
-
-    return () => unsub();
+      // 3. Load security overview (active sessions + audit log) in background
+      void refreshSecurityOverview();
+    } catch (err: any) {
+      console.error('Workspace bootstrap failed:', err);
+      const message =
+        err?.message ||
+        (languageRef.current === 'id'
+          ? 'Gagal memuat ruang kerja dari server.'
+          : 'Failed to load workspace from server.');
+      setBootstrapError(message);
+      setSaveStatus('error');
+      setSaveError(message);
+      setAuthReady(true);
+      showToast(
+        languageRef.current === 'id'
+          ? 'Gagal memuat ruang kerja dari database. Silakan coba lagi.'
+          : 'Unable to load your workspace from database. Please retry.',
+        'warning'
+      );
+    } finally {
+      setIsDataLoading(false);
+    }
   }, [reloadWorkspaceFromD1, refreshSecurityOverview, showToast]);
+
+  useEffect(() => {
+    void bootstrapWorkspace();
+  }, [bootstrapWorkspace]);
 
   // Automatic Daily Login Streak Recording (persisted in Cloudflare D1)
   useEffect(() => {
-    if (!firebaseUser || isDataLoading) return;
-    const uid = firebaseUser.uid;
+    if (!authUser || isDataLoading) return;
+    const uid = authUser.uid;
     const guardKey = `${uid}:${todayKey}`;
     if (recordedLoginKeyRef.current === guardKey) return;
 
@@ -819,11 +836,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       loginDates: nextLoginDates,
       bestLoginStreak: nextLoginMetrics.bestStreak,
     }).catch(() => {});
-  }, [firebaseUser, isDataLoading, todayKey]);
+  }, [authUser, isDataLoading, todayKey]);
 
   const recordWorkingDay = useCallback(() => {
-    if (!firebaseUser) return;
-    const uid = firebaseUser.uid;
+    if (!authUser) return;
+    const uid = authUser.uid;
     const currentDay = toLocalDateKey();
     const guardKey = `${uid}:${currentDay}`;
     if (recordedWorkKeyRef.current === guardKey) return;
@@ -856,20 +873,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       workingDates: nextWorkingDates,
       bestWorkingStreak: nextWorkingMetrics.bestStreak,
     }).catch(() => {});
-  }, [firebaseUser]);
+  }, [authUser]);
 
   const streakOverview = useMemo<StreakOverview>(
     () => computeStreakOverview(settings, activities, todayKey),
     [settings, activities, todayKey]
   );
-
-  // =========================================================================
-  // Auth Actions
-  // =========================================================================
-
-  const signInWithGoogle = useCallback(async () => {
-    await firebaseSignInWithGoogle();
-  }, []);
 
   const setThemePreference = useCallback(
     (pref: ThemePreference) => {
@@ -884,11 +893,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSettings(updated);
       saveLocalSettings(updated);
 
-      if (firebaseUser) {
+      if (authUser) {
         void updateSettingsD1Api({ theme: nextResolved, themePreference: pref }).catch(() => {});
       }
     },
-    [firebaseUser, systemTheme]
+    [authUser, systemTheme]
   );
 
   const toggleTheme = useCallback(() => {
@@ -941,10 +950,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return await deleteImageApi(imageId);
   }, []);
 
-  const currentUser: CollaboratorPresence | null = firebaseUser
+  const currentUser: CollaboratorPresence | null = authUser
     ? {
-        id: firebaseUser.uid,
-        name: firebaseUser.displayName || settings.penName || 'Author',
+        id: authUser.uid,
+        name: authUser.displayName || settings.penName || 'Author',
         color: '#d97706',
         activeProjectId: activeProjectId || undefined,
         activeSection: activeProjectTab,
@@ -954,14 +963,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     : null;
 
   const collaborators: CollaboratorPresence[] = currentUser ? [currentUser] : [];
-  const isRealtimeConnected = Boolean(firebaseUser && !isDataLoading);
+  const isRealtimeConnected = Boolean(authUser && !isDataLoading);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
   const latestActivity = activities[0] || null;
 
   const recordActivity = useCallback(
     async (act: Activity) => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
       const nextActivities = [act, ...activitiesRef.current].slice(0, MAX_ACTIVITIES);
       activitiesRef.current = nextActivities;
       setActivities(nextActivities);
@@ -971,7 +980,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.error('Failed to persist activity to D1:', err);
       }
     },
-    [firebaseUser]
+    [authUser]
   );
 
   // =========================================================================
@@ -980,8 +989,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const createProject = useCallback(
     async (data: Partial<Project>): Promise<Project> => {
-      if (!firebaseUser) {
-        throw new Error('Please sign in to create a project.');
+      if (!authUser) {
+        throw new Error('Workspace identity is not ready yet.');
       }
 
       const trimmedTitle = (data.title || '').trim();
@@ -991,7 +1000,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const template = data.template || 'Novel';
       const components = getDefaultComponentsForTemplate(template);
-      const uniqueId = generateStableId(`proj-${firebaseUser.uid.slice(0, 6)}`);
+      const uniqueId = generateStableId(`proj-${authUser.uid.slice(0, 6)}`);
       const nowIso = new Date().toISOString();
 
       const newProject: Project = {
@@ -1079,7 +1088,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw err;
       }
     },
-    [firebaseUser, recordActivity, recordWorkingDay, showToast]
+    [authUser, recordActivity, recordWorkingDay, showToast]
   );
 
   const updateProject = useCallback(
@@ -1091,7 +1100,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         syncAllChapterContents?: boolean;
       }
     ) => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
 
       const recalculated: Project = {
         ...recalculateProjectProgress(project),
@@ -1136,7 +1145,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw err;
       }
     },
-    [firebaseUser, recordWorkingDay, showToast]
+    [authUser, recordWorkingDay, showToast]
   );
 
   const retryLastSave = useCallback(async () => {
@@ -1147,7 +1156,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteProject = useCallback(
     async (id: string) => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
       const target = projectsRef.current.find((p) => p.id === id);
 
       const nextProjects = projectsRef.current.filter((p) => p.id !== id);
@@ -1184,16 +1193,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         throw err;
       }
     },
-    [firebaseUser, activeProjectId, showToast]
+    [authUser, activeProjectId, showToast]
   );
 
   const duplicateProject = useCallback(
     async (id: string) => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
       const source = projectsRef.current.find((p) => p.id === id);
       if (!source) return;
 
-      const copyId = generateStableId(`proj-${firebaseUser.uid.slice(0, 6)}`);
+      const copyId = generateStableId(`proj-${authUser.uid.slice(0, 6)}`);
       const cloned: Project = JSON.parse(JSON.stringify(source));
       const nowIso = new Date().toISOString();
       const duplicated: Project = recalculateProjectProgress({
@@ -1230,7 +1239,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'success'
       );
     },
-    [firebaseUser, recordActivity, showToast]
+    [authUser, recordActivity, showToast]
   );
 
   const archiveProject = useCallback(
@@ -1443,7 +1452,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteChapter = useCallback(
     async (projectId: string, chapterId: string) => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
       const proj = projectsRef.current.find((p) => p.id === projectId);
       if (!proj) return;
 
@@ -1492,7 +1501,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'info'
       );
     },
-    [firebaseUser, updateProject, showToast]
+    [authUser, updateProject, showToast]
   );
 
   // =========================================================================
@@ -1528,7 +1537,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
     ): Promise<ChapterSnapshot | null> => {
-      if (!firebaseUser) return null;
+      if (!authUser) return null;
       const proj = projectsRef.current.find((p) => p.id === projectId);
       if (!proj) return null;
       const ch = (proj.chapters || []).find((c) => c.id === chapterId);
@@ -1608,7 +1617,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return null;
       }
     },
-    [firebaseUser, showToast]
+    [authUser, showToast]
   );
 
   const restoreChapterSnapshot = useCallback(
@@ -1617,7 +1626,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       chapterId: string,
       snapshot: ChapterSnapshot
     ): Promise<boolean> => {
-      if (!firebaseUser) return false;
+      if (!authUser) return false;
       const proj = projectsRef.current.find((p) => p.id === projectId);
       if (!proj) return false;
       const ch = (proj.chapters || []).find((c) => c.id === chapterId);
@@ -1660,12 +1669,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       showToast(translate(languageRef.current, 'history.snapshotRestoredToast'), 'success');
       return true;
     },
-    [firebaseUser, createChapterSnapshot, updateChapter, showToast]
+    [authUser, createChapterSnapshot, updateChapter, showToast]
   );
 
   const deleteChapterSnapshot = useCallback(
     async (snapshotId: string): Promise<void> => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
       const nextSnapshots = snapshotsRef.current.filter((s) => s.id !== snapshotId);
       snapshotsRef.current = nextSnapshots;
       setSnapshots(nextSnapshots);
@@ -1676,7 +1685,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.error('Failed to delete snapshot from D1:', err);
       }
     },
-    [firebaseUser, showToast]
+    [authUser, showToast]
   );
 
   // =========================================================================
@@ -2257,7 +2266,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const undoActivity = useCallback(
     async (activityId: string) => {
-      if (!firebaseUser) return;
+      if (!authUser) return;
       const act = activitiesRef.current.find((a) => a.id === activityId);
       if (!act) return;
 
@@ -2281,7 +2290,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'info'
       );
     },
-    [firebaseUser, updateProject, showToast]
+    [authUser, updateProject, showToast]
   );
 
   // =========================================================================
@@ -2295,7 +2304,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSettings(updated);
       saveLocalSettings(updated);
 
-      if (firebaseUser) {
+      if (authUser) {
         try {
           await updateSettingsD1Api(newSettings);
           showToast(
@@ -2315,7 +2324,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     },
-    [firebaseUser, showToast]
+    [authUser, showToast]
   );
 
   const exportWorkspaceData = useCallback(() => {
@@ -2330,18 +2339,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         settings: settingsRef.current,
       },
     };
-    if (firebaseUser) {
+    if (authUser) {
       void recordSecurityAuditApi('backup_json_exported', {
         projectCount: projectsRef.current.length,
         snapshotCount: snapshotsRef.current.length,
       }).then(() => refreshSecurityOverview());
     }
     return JSON.stringify(data, null, 2);
-  }, [firebaseUser, refreshSecurityOverview]);
+  }, [authUser, refreshSecurityOverview]);
 
   const importWorkspaceData = useCallback(
     async (jsonString: string): Promise<boolean> => {
-      if (!firebaseUser) return false;
+      if (!authUser) return false;
       try {
         const parsed = JSON.parse(jsonString);
         const rawProjects = Array.isArray(parsed?.data?.projects)
@@ -2372,7 +2381,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         if (!ok) return false;
 
-        await reloadWorkspaceFromD1(firebaseUser);
+        await reloadWorkspaceFromD1(authUser);
         void refreshSecurityOverview();
         return true;
       } catch (err) {
@@ -2380,7 +2389,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
     },
-    [firebaseUser, reloadWorkspaceFromD1, refreshSecurityOverview]
+    [authUser, reloadWorkspaceFromD1, refreshSecurityOverview]
   );
 
   // Called ONLY after user confirms destructive Reset ConfirmModal in GlobalSettingsView
@@ -2394,8 +2403,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const resetSettings: UserSettings = {
       ...defaultUserSettings,
-      authorName: firebaseUser?.displayName || defaultUserSettings.authorName,
-      penName: firebaseUser?.displayName || defaultUserSettings.penName,
+      authorName: authUser?.displayName || defaultUserSettings.authorName,
+      penName: authUser?.displayName || defaultUserSettings.penName,
       theme: resolvedTheme,
       themePreference: themePreferenceRef.current,
       loginDates: [],
@@ -2409,9 +2418,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     clearLocalWorkspaceCache();
-    clearUserLocalFallbackProjects(firebaseUser?.uid);
+    clearUserLocalFallbackProjects(authUser?.uid);
 
-    if (firebaseUser) {
+    if (authUser) {
       await resetServerWorkspaceApi();
     }
 
@@ -2440,18 +2449,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'success'
     );
     return true;
-  }, [firebaseUser, resolvedTheme, refreshSecurityOverview, showToast]);
+  }, [authUser, resolvedTheme, refreshSecurityOverview, showToast]);
 
   return (
     <AppContext.Provider
       value={{
-        firebaseUser,
+        authUser,
         authReady,
         isDataLoading,
+        bootstrapError,
+        retryBootstrap: bootstrapWorkspace,
         saveStatus,
         saveError,
         retryLastSave,
-        signInWithGoogle,
         signOut,
         databaseInfo,
         securitySession,

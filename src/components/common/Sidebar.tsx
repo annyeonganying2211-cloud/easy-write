@@ -24,7 +24,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ isMobileOpen, setIsMobileOpen }) => {
   const {
-    firebaseUser,
+    authUser,
     signOut,
     activePage,
     setActivePage,
@@ -208,31 +208,33 @@ export const Sidebar: React.FC<SidebarProps> = ({ isMobileOpen, setIsMobileOpen 
               }`}
               title={t('nav.settings')}
             >
-              {firebaseUser?.photoURL ? (
+              {authUser?.photoURL ? (
                 <img
-                  src={firebaseUser.photoURL}
-                  alt={firebaseUser.displayName || 'Author'}
+                  src={authUser.photoURL}
+                  alt={authUser.displayName || 'Author'}
                   referrerPolicy="no-referrer"
                   className="w-7 h-7 rounded-full object-cover shrink-0 border border-neutral-200 dark:border-neutral-700"
                 />
               ) : (
                 <div className="w-7 h-7 rounded-full bg-amber-600 text-white flex items-center justify-center font-editorial font-bold text-xs shrink-0">
-                  {(firebaseUser?.displayName || settings.penName || 'W').charAt(0).toUpperCase()}
+                  {(authUser?.displayName || settings.penName || 'W').charAt(0).toUpperCase()}
                 </div>
               )}
               {!isCollapsed && (
                 <div className="overflow-hidden">
                   <div className="text-xs font-medium text-neutral-900 dark:text-neutral-100 truncate">
-                    {settings.penName || firebaseUser?.displayName || settings.authorName}
+                    {settings.penName || authUser?.displayName || settings.authorName}
                   </div>
                   <div className="text-[10px] text-neutral-400 truncate">
-                    {firebaseUser?.email || `${settings.dailyGoal} ${t('nav.wordsPerDay')}`}
+                    {authUser?.authMode === 'development'
+                      ? `${settings.dailyGoal} ${t('nav.wordsPerDay')}`
+                      : authUser?.email || `${settings.dailyGoal} ${t('nav.wordsPerDay')}`}
                   </div>
                 </div>
               )}
             </div>
 
-            {!isCollapsed && firebaseUser && (
+            {!isCollapsed && authUser && authUser.authMode !== 'development' && (
               <button
                 onClick={signOut}
                 className="p-2 text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-lg transition-colors shrink-0"

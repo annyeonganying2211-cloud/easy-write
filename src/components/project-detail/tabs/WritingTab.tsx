@@ -44,7 +44,7 @@ import {
 
 export const WritingTab: React.FC = () => {
   const {
-    firebaseUser,
+    authUser,
     activeProject,
     addChapter,
     updateChapter,
@@ -94,8 +94,8 @@ export const WritingTab: React.FC = () => {
   createChapterSnapshotRef.current = createChapterSnapshot;
   const getChapterSnapshotsRef = useRef(getChapterSnapshots);
   getChapterSnapshotsRef.current = getChapterSnapshots;
-  const firebaseUserRef = useRef(firebaseUser);
-  firebaseUserRef.current = firebaseUser;
+  const authUserRef = useRef(authUser);
+  authUserRef.current = authUser;
   const sessionSnapshotTrackerRef = useRef<
     Record<
       string,
@@ -156,7 +156,7 @@ export const WritingTab: React.FC = () => {
     return { html: '', text: '', fromNotes: false };
   }, []);
 
-  // Keep non-dirty drafts & formatting synced with latest Firestore project chapters
+  // Keep non-dirty drafts & formatting synced with latest Cloudflare D1 project chapters
   useEffect(() => {
     if (!activeProject) return;
     const nextText: Record<string, string> = {};
@@ -240,7 +240,7 @@ export const WritingTab: React.FC = () => {
       }
 
       // Automatic session version snapshotting (non-blocking)
-      const uid = firebaseUserRef.current?.uid;
+      const uid = authUserRef.current?.uid;
       if (uid) {
         void (async () => {
           const trackerKey = `${projectId}:${chapterId}`;
