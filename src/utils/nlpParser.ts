@@ -1,6 +1,6 @@
-import { Project, AutoInputParseResult, ProjectStatus, ChapterStatus, CharacterRole } from '../types';
-import { recalculateProjectProgress } from './completeness';
-import { AppLanguage, getLocaleForLanguage, translateRole, translateStatus } from './i18n';
+import type { Project, AutoInputParseResult, ProjectStatus, ChapterStatus, CharacterRole } from '../types/index.js';
+import { recalculateProjectProgress } from './completeness.js';
+import { type AppLanguage, getLocaleForLanguage, translateRole, translateStatus } from './i18n.js';
 
 /**
  * Intelligent natural-language parser for writer activity updates (English & Bahasa Indonesia).

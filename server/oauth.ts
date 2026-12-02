@@ -1,6 +1,6 @@
 import crypto from 'crypto';
-import { Request, Response } from 'express';
-import { queryOneD1 } from './d1Client';
+import type { Request, Response } from 'express';
+import { queryOneD1 } from './d1Client.js';
 
 export const SESSION_COOKIE_NAME = 'easywrite_session';
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days

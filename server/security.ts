@@ -1,7 +1,7 @@
 import crypto from 'crypto';
-import { Request, Response, NextFunction } from 'express';
-import { executeD1, queryD1, queryOneD1 } from './d1Client';
-import { extractSignedSessionToken, verifySignedSessionToken } from './oauth';
+import type { Request, Response, NextFunction } from 'express';
+import { executeD1, queryD1, queryOneD1 } from './d1Client.js';
+import { extractSignedSessionToken, verifySignedSessionToken } from './oauth.js';
 
 // Privacy-preserving hashing pepper (env override or random per-boot in-memory key)
 const FINGERPRINT_PEPPER =

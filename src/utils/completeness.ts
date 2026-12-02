@@ -1,4 +1,4 @@
-import { Project, ProjectComponent } from '../types';
+import type { Project, ProjectComponent } from '../types/index.js';
 
 /**
  * Counts words in any draft text string accurately.

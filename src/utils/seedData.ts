@@ -1,4 +1,4 @@
-import { Project, Activity, UserSettings } from '../types';
+import type { Project, Activity, UserSettings } from '../types/index.js';
 
 export const initialProjects: Project[] = [];
 

@@ -1,21 +1,21 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import path from 'path';
 import crypto from 'crypto';
-import { defaultUserSettings } from '../src/utils/seedData';
-import { Project, Activity, UserSettings, ChapterSnapshot } from '../src/types';
-import { recalculateProjectProgress } from '../src/utils/completeness';
-import { parseAutomaticInput } from '../src/utils/nlpParser';
+import { defaultUserSettings } from '../src/utils/seedData.js';
+import type { Project, Activity, UserSettings, ChapterSnapshot } from '../src/types/index.js';
+import { recalculateProjectProgress } from '../src/utils/completeness.js';
+import { parseAutomaticInput } from '../src/utils/nlpParser.js';
 import {
   ensureD1Schema,
   executeD1,
   getDatabaseProviderInfo,
   queryD1,
   queryOneD1,
-} from './d1Client';
+} from './d1Client.js';
 import {
-  AppUserIdentity,
-  AuthenticatedRequest,
+  type AppUserIdentity,
+  type AuthenticatedRequest,
   createOrRefreshUserSession,
   createRateLimiter,
   extractClientIp,
@@ -30,7 +30,7 @@ import {
   revokeUserSession,
   sameOriginGuardMiddleware,
   securityHeadersMiddleware,
-} from './security';
+} from './security.js';
 import {
   buildGoogleAuthorizationUrl,
   clearSessionCookie,
@@ -40,7 +40,7 @@ import {
   setSessionCookie,
   signSessionToken,
   verifyAndConsumeOAuthState,
-} from './oauth';
+} from './oauth.js';
 
 // ImageKit.io configuration (private key strictly from server-side process.env)
 const IMAGEKIT_UPLOAD_API = 'https://upload.imagekit.io/api/v1/files/upload';

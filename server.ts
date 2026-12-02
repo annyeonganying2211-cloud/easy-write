@@ -3,9 +3,9 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import app from './server/app';
-import { ensureD1Schema, getDatabaseProviderInfo } from './server/d1Client';
-import { getGoogleOAuthConfig } from './server/oauth';
+import app from './server/app.js';
+import { ensureD1Schema, getDatabaseProviderInfo } from './server/d1Client.js';
+import { getGoogleOAuthConfig } from './server/oauth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

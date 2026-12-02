@@ -12,6 +12,7 @@
     ],
     "skipLibCheck": true,
     "moduleResolution": "bundler",
+    "esModuleInterop": true,
     "isolatedModules": true,
     "moduleDetection": "force",
     "allowJs": true,
@@ -21,9 +22,14 @@
         "./*"
       ]
     },
-    "allowImportingTsExtensions": true,
     "noEmit": true
   },
+  "include": [
+    "api/**/*",
+    "server/**/*",
+    "server.ts",
+    "src/**/*"
+  ],
   "exclude": [
     "node_modules",
     "dist",
