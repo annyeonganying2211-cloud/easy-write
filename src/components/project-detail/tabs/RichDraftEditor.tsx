@@ -21,7 +21,11 @@ import {
   plainTextToRichHtml,
   sanitizeRichHtml,
 } from '../../../utils/richText';
-import { shouldAutoCapitalizeBeforeCaret } from '../../../utils/editorAssist';
+import {
+  ProofreadLanguagePref,
+  shouldAutoCapitalizeBeforeCaret,
+  shouldAutoCapitalizeEnglishPronounI,
+} from '../../../utils/editorAssist';
 import { TranslationKey } from '../../../utils/i18n';
 import {
   Bold,
@@ -61,6 +65,8 @@ interface RichDraftEditorProps {
   autoCapitalizeEnabled?: boolean;
   proofreadingEnabled?: boolean;
   effectiveProofLang?: 'en' | 'id';
+  languagePref?: ProofreadLanguagePref;
+  uiLanguage?: 'en' | 'id';
   onContentChange: (next: { html: string; text: string }) => void;
   onFormattingChange: (next: ChapterFormatting) => void;
   onBlur: () => void;
@@ -109,6 +115,100 @@ function collectBlockTextWithNodes(
   return { rawText, segments };
 }
 
+function collectTextBeforeInBlock(
+  blockEl: Element,
+  targetNode: Node,
+  targetOffset: number
+): string {
+  let out = '';
+  let done = false;
+
+  const walk = (node: Node) => {
+    if (done) return;
+    if (node === targetNode) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        out += (node.textContent || '').slice(0, targetOffset);
+      } else {
+        const limit = Math.min(targetOffset, node.childNodes.length);
+        for (let i = 0; i < limit; i++) {
+          walk(node.childNodes[i]);
+          if (done) break;
+        }
+      }
+      done = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent || '';
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = (node as HTMLElement).tagName.toLowerCase();
+    if (tag === 'br') {
+      out += '\n';
+      return;
+    }
+    for (const child of Array.from(node.childNodes)) {
+      walk(child);
+      if (done) break;
+    }
+  };
+
+  walk(blockEl);
+  return out.replace(/\u00A0/g, ' ');
+}
+
+function getFirstCharAfterInBlock(
+  blockEl: Element,
+  targetTextNode: Text,
+  targetOffset: number
+): string {
+  const afterInSame = (targetTextNode.textContent || '').charAt(targetOffset);
+  if (afterInSame) {
+    return afterInSame.replace(/\u00A0/g, ' ');
+  }
+
+  let passedTarget = false;
+  let found = '';
+
+  const walk = (node: Node) => {
+    if (found) return;
+    if (node === targetTextNode) {
+      passedTarget = true;
+      return;
+    }
+    if (!passedTarget) {
+      if (node.contains(targetTextNode)) {
+        for (const child of Array.from(node.childNodes)) {
+          walk(child);
+          if (found) break;
+        }
+      }
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const txt = (node.textContent || '').replace(/\u00A0/g, ' ');
+      if (txt.length > 0) {
+        found = txt.charAt(0);
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = (node as HTMLElement).tagName.toLowerCase();
+    if (tag === 'br') {
+      found = '\n';
+      return;
+    }
+    for (const child of Array.from(node.childNodes)) {
+      walk(child);
+      if (found) break;
+    }
+  };
+
+  walk(blockEl);
+  return found;
+}
+
 export const RichDraftEditor = forwardRef<RichDraftEditorHandle, RichDraftEditorProps>(
   (
     {
@@ -121,6 +221,8 @@ export const RichDraftEditor = forwardRef<RichDraftEditorHandle, RichDraftEditor
       autoCapitalizeEnabled = true,
       proofreadingEnabled = true,
       effectiveProofLang = 'en',
+      languagePref = 'auto',
+      uiLanguage = 'en',
       onContentChange,
       onFormattingChange,
       onBlur,
@@ -133,6 +235,9 @@ export const RichDraftEditor = forwardRef<RichDraftEditorHandle, RichDraftEditor
     const lastEmittedHtmlRef = useRef<string>(initialHtml);
     const isFocusedRef = useRef(false);
     const isComposingRef = useRef(false);
+    const isApplyingAutoCapRef = useRef(false);
+    const lastAutoCapRef = useRef<{ textBefore: string; lowerChar: string } | null>(null);
+    const suppressedBoundaryRef = useRef<{ textBefore: string; lowerChar: string } | null>(null);
 
     const normalizedFmt = normalizeChapterFormatting(formatting);
 
@@ -430,11 +535,46 @@ export const RichDraftEditor = forwardRef<RichDraftEditorHandle, RichDraftEditor
       emitEditorChange();
     };
 
-    // Safely autocapitalize the just-typed character at sentence/paragraph starts
+    const replaceRangePreservingUndo = useCallback(
+      (startNode: Text, startOffset: number, endOffset: number, replacement: string) => {
+        const sel = window.getSelection();
+        if (!sel) return false;
+
+        const targetRange = document.createRange();
+        targetRange.setStart(startNode, startOffset);
+        targetRange.setEnd(startNode, endOffset);
+        sel.removeAllRanges();
+        sel.addRange(targetRange);
+
+        isApplyingAutoCapRef.current = true;
+        let appliedByExec = false;
+        try {
+          appliedByExec = document.execCommand('insertText', false, replacement);
+        } catch {
+          appliedByExec = false;
+        } finally {
+          isApplyingAutoCapRef.current = false;
+        }
+
+        if (!appliedByExec) {
+          startNode.replaceData(startOffset, endOffset - startOffset, replacement);
+          const restoredRange = document.createRange();
+          restoredRange.setStart(startNode, startOffset + replacement.length);
+          restoredRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(restoredRange);
+        }
+        return true;
+      },
+      []
+    );
+
+    // Safely autocapitalize the just-typed character at sentence/paragraph/direct-quote starts
     const tryAutoCapitalizeAtCaret = useCallback(
-      (inputType?: string) => {
-        if (!autoCapitalizeEnabled || isComposingRef.current) return;
-        if (inputType && inputType !== 'insertText') return;
+      (inputType?: string, inputData?: string | null) => {
+        if (!autoCapitalizeEnabled || isComposingRef.current || isApplyingAutoCapRef.current) {
+          return;
+        }
 
         const el = editorRef.current;
         if (!el) return;
@@ -442,46 +582,109 @@ export const RichDraftEditor = forwardRef<RichDraftEditorHandle, RichDraftEditor
         if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return;
 
         const range = sel.getRangeAt(0);
-        if (range.startContainer.nodeType !== Node.TEXT_NODE) return;
+        const startContainer = range.startContainer;
+        if (!el.contains(startContainer)) return;
 
-        const textNode = range.startContainer as Text;
-        if (!el.contains(textNode)) return;
+        const enclosingBlock = findEnclosingBlock(startContainer, el) || el;
 
+        // Track intentional Backspace/Delete over a just-autocapitalized character so user lowercase sticks
+        if (inputType && inputType.startsWith('delete')) {
+          if (lastAutoCapRef.current) {
+            const currentBefore = collectTextBeforeInBlock(
+              enclosingBlock,
+              startContainer,
+              range.startOffset
+            );
+            if (currentBefore === lastAutoCapRef.current.textBefore) {
+              suppressedBoundaryRef.current = { ...lastAutoCapRef.current };
+            }
+            lastAutoCapRef.current = null;
+          }
+          return;
+        }
+
+        if (inputType && inputType !== 'insertText') return;
+        if (typeof inputData === 'string' && inputData.length !== 1) return;
+        if (startContainer.nodeType !== Node.TEXT_NODE) return;
+
+        const textNode = startContainer as Text;
         const caretOffset = range.startOffset;
         if (caretOffset < 1) return;
 
         const nodeText = textNode.textContent || '';
         const justTypedChar = nodeText.charAt(caretOffset - 1);
+
+        // A. English-only: standalone lowercase "i" completed with a space or punctuation separator
+        if (caretOffset >= 2 && nodeText.charAt(caretOffset - 2) === 'i') {
+          const textBeforeSeparator = collectTextBeforeInBlock(
+            enclosingBlock,
+            textNode,
+            caretOffset - 1
+          );
+          const textBeforePronoun = textBeforeSeparator.slice(0, -1);
+          const isSuppressedI =
+            suppressedBoundaryRef.current &&
+            suppressedBoundaryRef.current.textBefore === textBeforePronoun &&
+            suppressedBoundaryRef.current.lowerChar === 'i';
+
+          if (
+            !isSuppressedI &&
+            shouldAutoCapitalizeEnglishPronounI(textBeforeSeparator, justTypedChar, {
+              language: languagePref,
+              uiLanguage,
+            })
+          ) {
+            replaceRangePreservingUndo(textNode, caretOffset - 2, caretOffset, `I${justTypedChar}`);
+            lastAutoCapRef.current = { textBefore: textBeforePronoun, lowerChar: 'i' };
+            suppressedBoundaryRef.current = null;
+            return;
+          }
+        }
+
         const upperChar = justTypedChar.toLocaleUpperCase();
         if (justTypedChar === upperChar || !/^[a-zà-öø-ÿ]$/.test(justTypedChar)) {
+          lastAutoCapRef.current = null;
           return;
         }
 
-        // Do not capitalize mid-word insertions when word characters follow immediately
-        const charAfter = nodeText.charAt(caretOffset);
+        // Never capitalize mid-word insertions when word characters follow immediately
+        const charAfter = getFirstCharAfterInBlock(enclosingBlock, textNode, caretOffset);
         if (charAfter && /[A-Za-zÀ-ÖØ-öø-ÿ]/.test(charAfter)) {
           return;
         }
 
-        const block = findEnclosingBlock(textNode, el) || el;
-        const preRange = document.createRange();
-        preRange.selectNodeContents(block);
-        preRange.setEnd(textNode, caretOffset - 1);
-        const textBeforeChar = preRange.toString().replace(/\u00A0/g, ' ');
+        const textBeforeChar = collectTextBeforeInBlock(
+          enclosingBlock,
+          textNode,
+          caretOffset - 1
+        );
 
-        if (!shouldAutoCapitalizeBeforeCaret(textBeforeChar)) {
+        // Respect intentional lowercase when user deleted an autocapped letter at this boundary
+        if (
+          suppressedBoundaryRef.current &&
+          suppressedBoundaryRef.current.textBefore === textBeforeChar &&
+          suppressedBoundaryRef.current.lowerChar === justTypedChar
+        ) {
+          suppressedBoundaryRef.current = null;
+          lastAutoCapRef.current = null;
+          return;
+        }
+        suppressedBoundaryRef.current = null;
+
+        if (
+          !shouldAutoCapitalizeBeforeCaret(textBeforeChar, {
+            language: languagePref,
+            uiLanguage,
+          })
+        ) {
+          lastAutoCapRef.current = null;
           return;
         }
 
-        textNode.replaceData(caretOffset - 1, 1, upperChar);
-
-        const restoredRange = document.createRange();
-        restoredRange.setStart(textNode, caretOffset);
-        restoredRange.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(restoredRange);
+        replaceRangePreservingUndo(textNode, caretOffset - 1, caretOffset, upperChar);
+        lastAutoCapRef.current = { textBefore: textBeforeChar, lowerChar: justTypedChar };
       },
-      [autoCapitalizeEnabled]
+      [autoCapitalizeEnabled, languagePref, replaceRangePreservingUndo, uiLanguage]
     );
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1019,8 +1222,9 @@ export const RichDraftEditor = forwardRef<RichDraftEditorHandle, RichDraftEditor
               refreshActiveFormats();
             }}
             onInput={(e) => {
-              const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
-              tryAutoCapitalizeAtCaret(inputType);
+              if (isApplyingAutoCapRef.current) return;
+              const nativeEvt = e.nativeEvent as InputEvent | undefined;
+              tryAutoCapitalizeAtCaret(nativeEvt?.inputType, nativeEvt?.data);
               emitEditorChange();
               refreshActiveFormats();
             }}

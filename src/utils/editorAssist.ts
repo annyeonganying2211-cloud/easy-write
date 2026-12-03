@@ -24,13 +24,18 @@ const ENGLISH_ABBREVIATIONS = new Set([
   'sr',
   'jr',
   'st',
+  'rev',
+  'gen',
+  'col',
+  'lt',
+  'sgt',
+  'capt',
   'vs',
   'etc',
   'eg',
   'e.g',
   'ie',
   'i.e',
-  'no',
   'vol',
   'ch',
   'fig',
@@ -50,10 +55,14 @@ const INDONESIAN_ABBREVIATIONS = new Set([
   'dr',
   'drs',
   'dra',
+  'drg',
+  'drh',
   'ir',
   'prof',
   'hj',
   'h',
+  'kh',
+  'k.h',
   'sdr',
   'sdri',
   'bpk',
@@ -61,17 +70,27 @@ const INDONESIAN_ABBREVIATIONS = new Set([
   'ny',
   'nn',
   'tn',
+  'pdt',
+  'rm',
+  'ust',
+  'kol',
+  'jend',
+  'letjen',
+  'mayjen',
+  'brigjen',
+  'kpt',
   'dkk',
   'dll',
   'dsb',
   'dst',
   'hlm',
   'hal',
-  'no',
   'tgl',
   'thn',
+  'bln',
   'jl',
   'jln',
+  'gg',
   'kab',
   'kec',
   'kel',
@@ -80,7 +99,24 @@ const INDONESIAN_ABBREVIATIONS = new Set([
   'yth',
   'a.n',
   'u.b',
+  'u.p',
   's.d',
+  'd.p.p',
+  's.h',
+  'm.h',
+  's.pd',
+  'm.pd',
+  's.e',
+  'm.m',
+  's.t',
+  'm.t',
+  's.si',
+  'm.si',
+  's.kom',
+  'm.kom',
+  's.ked',
+  'sp.a',
+  'ph.d',
   'yg',
   'dgn',
   'tsb',
@@ -90,6 +126,25 @@ const INDONESIAN_ABBREVIATIONS = new Set([
   'cv',
   'tbk',
   'rp',
+  'ps',
+  'ay',
+  'lamp',
+  'cet',
+  'ed',
+  'gbr',
+  'kpd',
+  'ttg',
+  'utk',
+  'sdg',
+  'dlm',
+  'pd',
+  'krn',
+  'blm',
+  'sdh',
+  'tdk',
+  'w.i.b',
+  'w.i.t.a',
+  'w.i.t',
 ]);
 
 const INDONESIAN_STOPWORDS = new Set([
@@ -107,18 +162,27 @@ const INDONESIAN_STOPWORDS = new Set([
   'pada',
   'saya',
   'aku',
+  'kamu',
+  'engkau',
   'dia',
+  'ia',
   'mereka',
   'kami',
   'kita',
   'ada',
   'sudah',
   'belum',
+  'sedang',
   'akan',
+  'mau',
+  'ingin',
   'bisa',
+  'dapat',
+  'harus',
   'oleh',
   'atau',
   'karena',
+  'sebab',
   'tetapi',
   'tapi',
   'namun',
@@ -127,12 +191,83 @@ const INDONESIAN_STOPWORDS = new Set([
   'saat',
   'ketika',
   'dalam',
+  'luar',
+  'atas',
+  'bawah',
+  'depan',
+  'belakang',
+  'samping',
   'sebuah',
   'para',
   'bahwa',
   'juga',
   'telah',
   'masih',
+  'lagi',
+  'saja',
+  'hanya',
+  'sangat',
+  'sekali',
+  'besok',
+  'kemarin',
+  'hari',
+  'pagi',
+  'siang',
+  'malam',
+  'rumah',
+  'rumahnya',
+  'pergi',
+  'datang',
+  'pulang',
+  'tinggal',
+  'bertemu',
+  'bekerja',
+  'makan',
+  'minum',
+  'tidur',
+  'berkata',
+  'bertanya',
+  'menjawab',
+  'tahu',
+  'kenal',
+  'apa',
+  'apakah',
+  'siapa',
+  'kapan',
+  'mana',
+  'dimana',
+  'bagaimana',
+  'mengapa',
+  'kenapa',
+  'huruf',
+  'kata',
+  'kalimat',
+  'bab',
+  'pasal',
+  'ayat',
+  'ibu',
+  'bapak',
+  'adik',
+  'kakak',
+  'orang',
+  'anak',
+  'dr',
+  'dkk',
+  'dll',
+  'dsb',
+  'dst',
+  'yth',
+  'bpk',
+  'sdr',
+  'sdri',
+  'jl',
+  'jln',
+  'hlm',
+  'tgl',
+  'thn',
+  'yg',
+  'dgn',
+  'tsb',
 ]);
 
 const ENGLISH_STOPWORDS = new Set([
@@ -259,6 +394,56 @@ const ID_TYPO_DICTIONARY: Record<string, { fix: string; noteId: string; noteEn: 
   sebenernya: { fix: 'sebenarnya', noteId: 'Bentuk baku KBBI adalah "sebenarnya".', noteEn: 'Standard Indonesian spelling is "sebenarnya".' },
 };
 
+// Optional EYD V capitalization suggestions (applied ONLY when user explicitly accepts in Proofreading)
+const ID_EYD_PROPER_CAPS: Record<string, { fix: string; noteId: string; noteEn: string }> = {
+  senin: { fix: 'Senin', noteId: 'Menurut EYD V, nama hari diawali huruf kapital: "Senin".', noteEn: 'Days of the week are capitalized in EYD V: "Senin".' },
+  selasa: { fix: 'Selasa', noteId: 'Menurut EYD V, nama hari diawali huruf kapital: "Selasa".', noteEn: 'Days of the week are capitalized in EYD V: "Selasa".' },
+  rabu: { fix: 'Rabu', noteId: 'Menurut EYD V, nama hari diawali huruf kapital: "Rabu".', noteEn: 'Days of the week are capitalized in EYD V: "Rabu".' },
+  kamis: { fix: 'Kamis', noteId: 'Menurut EYD V, nama hari diawali huruf kapital: "Kamis".', noteEn: 'Days of the week are capitalized in EYD V: "Kamis".' },
+  jumat: { fix: 'Jumat', noteId: 'Menurut EYD V, nama hari diawali huruf kapital: "Jumat".', noteEn: 'Days of the week are capitalized in EYD V: "Jumat".' },
+  sabtu: { fix: 'Sabtu', noteId: 'Menurut EYD V, nama hari diawali huruf kapital: "Sabtu".', noteEn: 'Days of the week are capitalized in EYD V: "Sabtu".' },
+  januari: { fix: 'Januari', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Januari".', noteEn: 'Month names are capitalized in EYD V: "Januari".' },
+  februari: { fix: 'Februari', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Februari".', noteEn: 'Month names are capitalized in EYD V: "Februari".' },
+  maret: { fix: 'Maret', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Maret".', noteEn: 'Month names are capitalized in EYD V: "Maret".' },
+  april: { fix: 'April', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "April".', noteEn: 'Month names are capitalized in EYD V: "April".' },
+  mei: { fix: 'Mei', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Mei".', noteEn: 'Month names are capitalized in EYD V: "Mei".' },
+  juni: { fix: 'Juni', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Juni".', noteEn: 'Month names are capitalized in EYD V: "Juni".' },
+  juli: { fix: 'Juli', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Juli".', noteEn: 'Month names are capitalized in EYD V: "Juli".' },
+  agustus: { fix: 'Agustus', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Agustus".', noteEn: 'Month names are capitalized in EYD V: "Agustus".' },
+  september: { fix: 'September', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "September".', noteEn: 'Month names are capitalized in EYD V: "September".' },
+  oktober: { fix: 'Oktober', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Oktober".', noteEn: 'Month names are capitalized in EYD V: "Oktober".' },
+  november: { fix: 'November', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "November".', noteEn: 'Month names are capitalized in EYD V: "November".' },
+  desember: { fix: 'Desember', noteId: 'Menurut EYD V, nama bulan diawali huruf kapital: "Desember".', noteEn: 'Month names are capitalized in EYD V: "Desember".' },
+  islam: { fix: 'Islam', noteId: 'Menurut EYD V, nama agama diawali huruf kapital: "Islam".', noteEn: 'Names of religions are capitalized in EYD V: "Islam".' },
+  kristen: { fix: 'Kristen', noteId: 'Menurut EYD V, nama agama diawali huruf kapital: "Kristen".', noteEn: 'Names of religions are capitalized in EYD V: "Kristen".' },
+  katolik: { fix: 'Katolik', noteId: 'Menurut EYD V, nama agama diawali huruf kapital: "Katolik".', noteEn: 'Names of religions are capitalized in EYD V: "Katolik".' },
+  hindu: { fix: 'Hindu', noteId: 'Menurut EYD V, nama agama diawali huruf kapital: "Hindu".', noteEn: 'Names of religions are capitalized in EYD V: "Hindu".' },
+  buddha: { fix: 'Buddha', noteId: 'Menurut EYD V, nama agama diawali huruf kapital: "Buddha".', noteEn: 'Names of religions are capitalized in EYD V: "Buddha".' },
+  konghucu: { fix: 'Konghucu', noteId: 'Menurut EYD V, nama agama diawali huruf kapital: "Konghucu".', noteEn: 'Names of religions are capitalized in EYD V: "Konghucu".' },
+  natal: { fix: 'Natal', noteId: 'Menurut EYD V, nama hari raya diawali huruf kapital: "Natal".', noteEn: 'Holiday names are capitalized in EYD V: "Natal".' },
+  waisak: { fix: 'Waisak', noteId: 'Menurut EYD V, nama hari raya diawali huruf kapital: "Waisak".', noteEn: 'Holiday names are capitalized in EYD V: "Waisak".' },
+  nyepi: { fix: 'Nyepi', noteId: 'Menurut EYD V, nama hari raya diawali huruf kapital: "Nyepi".', noteEn: 'Holiday names are capitalized in EYD V: "Nyepi".' },
+  imlek: { fix: 'Imlek', noteId: 'Menurut EYD V, nama hari raya diawali huruf kapital: "Imlek".', noteEn: 'Holiday names are capitalized in EYD V: "Imlek".' },
+  idulfitri: { fix: 'Idulfitri', noteId: 'Menurut EYD V, nama hari raya ditulis kapital: "Idulfitri".', noteEn: 'Holiday names are capitalized in EYD V: "Idulfitri".' },
+  iduladha: { fix: 'Iduladha', noteId: 'Menurut EYD V, nama hari raya ditulis kapital: "Iduladha".', noteEn: 'Holiday names are capitalized in EYD V: "Iduladha".' },
+  indonesia: { fix: 'Indonesia', noteId: 'Menurut EYD V, nama geografis/negara diawali huruf kapital: "Indonesia".', noteEn: 'Geographical names are capitalized in EYD V: "Indonesia".' },
+  jakarta: { fix: 'Jakarta', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Jakarta".', noteEn: 'Place names are capitalized in EYD V: "Jakarta".' },
+  yogyakarta: { fix: 'Yogyakarta', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Yogyakarta".', noteEn: 'Place names are capitalized in EYD V: "Yogyakarta".' },
+  bandung: { fix: 'Bandung', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Bandung".', noteEn: 'Place names are capitalized in EYD V: "Bandung".' },
+  surabaya: { fix: 'Surabaya', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Surabaya".', noteEn: 'Place names are capitalized in EYD V: "Surabaya".' },
+  medan: { fix: 'Medan', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Medan".', noteEn: 'Place names are capitalized in EYD V: "Medan".' },
+  semarang: { fix: 'Semarang', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Semarang".', noteEn: 'Place names are capitalized in EYD V: "Semarang".' },
+  makassar: { fix: 'Makassar', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Makassar".', noteEn: 'Place names are capitalized in EYD V: "Makassar".' },
+  palembang: { fix: 'Palembang', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Palembang".', noteEn: 'Place names are capitalized in EYD V: "Palembang".' },
+  denpasar: { fix: 'Denpasar', noteId: 'Menurut EYD V, nama kota/geografis diawali huruf kapital: "Denpasar".', noteEn: 'Place names are capitalized in EYD V: "Denpasar".' },
+  bali: { fix: 'Bali', noteId: 'Menurut EYD V, nama geografis diawali huruf kapital: "Bali".', noteEn: 'Geographical names are capitalized in EYD V: "Bali".' },
+  jawa: { fix: 'Jawa', noteId: 'Menurut EYD V, nama geografis diawali huruf kapital: "Jawa".', noteEn: 'Geographical names are capitalized in EYD V: "Jawa".' },
+  sumatra: { fix: 'Sumatra', noteId: 'Menurut EYD V, nama geografis diawali huruf kapital: "Sumatra".', noteEn: 'Geographical names are capitalized in EYD V: "Sumatra".' },
+  kalimantan: { fix: 'Kalimantan', noteId: 'Menurut EYD V, nama geografis diawali huruf kapital: "Kalimantan".', noteEn: 'Geographical names are capitalized in EYD V: "Kalimantan".' },
+  sulawesi: { fix: 'Sulawesi', noteId: 'Menurut EYD V, nama geografis diawali huruf kapital: "Sulawesi".', noteEn: 'Geographical names are capitalized in EYD V: "Sulawesi".' },
+  papua: { fix: 'Papua', noteId: 'Menurut EYD V, nama geografis diawali huruf kapital: "Papua".', noteEn: 'Geographical names are capitalized in EYD V: "Papua".' },
+};
+
 // High-confidence English typo dictionary
 const EN_TYPO_DICTIONARY: Record<string, string> = {
   teh: 'the',
@@ -375,24 +560,58 @@ export function resolveProofreadingLanguage(
   return uiLanguage;
 }
 
+export interface AutoCapOptions {
+  language?: ProofreadLanguagePref;
+  uiLanguage?: ResolvedProofLanguage;
+}
+
+function isAbbreviationToken(rawToken: string, resolvedLang: ResolvedProofLanguage): boolean {
+  const normalized = rawToken.toLowerCase().replace(/^\.+/, '');
+  if (!normalized) return false;
+  const abbrSet =
+    resolvedLang === 'id' ? INDONESIAN_ABBREVIATIONS : ENGLISH_ABBREVIATIONS;
+  if (abbrSet.has(normalized)) {
+    return true;
+  }
+  // Single-letter initials like "A." or "J. R."
+  if (/^[a-z]$/.test(normalized)) {
+    return true;
+  }
+  // Multi-part dotted abbreviations / degrees / domains like "S.H.", "M.Pd.", "a.n.", "e.g."
+  if (/^[a-z]{1,4}(\.[a-z]{1,4})+$/.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Determines whether a newly typed single lowercase letter immediately following `textBeforeTypedChar`
- * begins a new paragraph/document or a new sentence (skipping ellipses, decimals, URLs, and abbreviations).
+ * begins a new document/paragraph, a new sentence (EYD V or English), or a direct quotation.
+ * Skips ordinary words after spaces, abbreviations, initials, decimals, ellipses, and poetic soft line breaks.
  */
-export function shouldAutoCapitalizeBeforeCaret(textBeforeTypedChar: string): boolean {
+export function shouldAutoCapitalizeBeforeCaret(
+  textBeforeTypedChar: string,
+  options: AutoCapOptions = {}
+): boolean {
   if (!textBeforeTypedChar) return true;
 
-  // Check current line since last newline
-  const lastNewlineIdx = textBeforeTypedChar.lastIndexOf('\n');
-  const linePrefix =
-    lastNewlineIdx >= 0 ? textBeforeTypedChar.slice(lastNewlineIdx + 1) : textBeforeTypedChar;
+  const resolvedLang = resolveProofreadingLanguage(
+    textBeforeTypedChar,
+    options.language,
+    options.uiLanguage || 'en'
+  );
 
-  // Paragraph start (only whitespace and optional opening quote/bracket before the letter)
-  if (/^[\s\u00A0"“'‘(\[—–-]*$/.test(linePrefix)) {
+  // 1. Document start or explicit blank-line paragraph break (optional opening quote/bracket/em-dash)
+  if (/(?:^|\n[ \t\u00A0]*\n)[ \t\u00A0"“'‘(\[—]*$/.test(textBeforeTypedChar)) {
     return true;
   }
 
-  // Must end with sentence punctuation [.!?], optional closing quote/paren, >=1 whitespace, optional opening quote/paren
+  // 2. Direct quotation opening introduced by comma or colon (e.g. `Dia berkata, 'aku...` or `Dia bertanya: "apa...`)
+  if (/[,:][\s\u00A0]+["“'‘]$/.test(textBeforeTypedChar)) {
+    return true;
+  }
+
+  // 3. Sentence boundary [.!?] + optional closing quote/paren + whitespace/line break + optional opening quote/paren
   const match = textBeforeTypedChar.match(/([.!?…])(["”'’)\]]*)[\s\u00A0]+(["“'‘(\[]*)$/);
   if (!match) return false;
 
@@ -407,31 +626,43 @@ export function shouldAutoCapitalizeBeforeCaret(textBeforeTypedChar: string): bo
     return false;
   }
 
-  // Skip decimal/number prefixes like "3. 5"
+  // Skip decimal/number/list prefixes like "2.5" or "1."
   if (punctuation === '.' && /\d$/.test(beforePunctuation)) {
     return false;
   }
 
-  // Extract immediate token before '.' to skip EN/ID abbreviations & initials
+  // Extract immediate token before '.' to skip language-appropriate abbreviations, initials, and URLs
   if (punctuation === '.') {
     const tokenMatch = beforePunctuation.match(/([A-Za-zÀ-ÖØ-öø-ÿ.]+)$/);
-    if (tokenMatch) {
-      const token = tokenMatch[1].toLowerCase();
-      const normalized = token.replace(/^\.+/, '');
-      if (
-        ENGLISH_ABBREVIATIONS.has(normalized) ||
-        INDONESIAN_ABBREVIATIONS.has(normalized)
-      ) {
-        return false;
-      }
-      // Single-letter initial like "A. " or "J. R. "
-      if (/^[a-z]$/.test(normalized)) {
-        return false;
-      }
+    if (tokenMatch && isAbbreviationToken(tokenMatch[1], resolvedLang)) {
+      return false;
     }
   }
 
   return true;
+}
+
+/**
+ * In English writing mode only, safely detects a completed standalone lowercase pronoun "i"
+ * right when a trailing word separator (space/punctuation) is typed. Never triggers in Indonesian mode.
+ */
+export function shouldAutoCapitalizeEnglishPronounI(
+  textBeforeTypedSeparator: string,
+  typedSeparator: string,
+  options: AutoCapOptions = {}
+): boolean {
+  if (!textBeforeTypedSeparator || !/^[\s\u00A0.,!?;:'"”’]$/.test(typedSeparator)) {
+    return false;
+  }
+  const resolvedLang = resolveProofreadingLanguage(
+    textBeforeTypedSeparator,
+    options.language,
+    options.uiLanguage || 'en'
+  );
+  if (resolvedLang !== 'en') {
+    return false;
+  }
+  return /(?:^|[\s\u00A0"“(\[])i$/.test(textBeforeTypedSeparator);
 }
 
 function buildQuoteRanges(text: string): Array<[number, number]> {
@@ -569,6 +800,37 @@ export function analyzeTextProofreading(
               reasonId: entry.noteId,
               reasonEn: entry.noteEn,
             });
+          } else if (word === lower) {
+            const eydCap = ID_EYD_PROPER_CAPS[lower];
+            if (eydCap) {
+              pushSuggestion({
+                category: 'grammar',
+                language: 'id',
+                start,
+                end,
+                original: word,
+                suggestion: eydCap.fix,
+                canApply: true,
+                reasonId: eydCap.noteId,
+                reasonEn: eydCap.noteEn,
+              });
+            } else if (
+              lower === 'minggu' &&
+              prevWord &&
+              prevWord.lower === 'hari'
+            ) {
+              pushSuggestion({
+                category: 'grammar',
+                language: 'id',
+                start,
+                end,
+                original: word,
+                suggestion: 'Minggu',
+                canApply: true,
+                reasonId: 'Menurut EYD V, nama hari diawali huruf kapital: "hari Minggu".',
+                reasonEn: 'Day name "Minggu" should be capitalized after "hari".',
+              });
+            }
           }
         } else {
           // English standalone lowercase "i" and contractions
@@ -665,24 +927,21 @@ export function analyzeTextProofreading(
     }
   }
 
-  // 3. Sentence capitalization checks after punctuation (. ? !) outside dialogue ellipses/abbreviations
-  const capRegex = /(^|[.!?]["”'’)\]]*[ \t]+)["“'‘(\[]*([a-zà-öø-ÿ])/gm;
+  // 3. Sentence, paragraph, & direct-quotation capitalization checks (EYD V & English)
+  const capRegex =
+    /(^|\n[ \t]*\n|[.!?]["”'’)\]]*[\s\u00A0]+|[,:][ \t]+(?=["“'‘]))["“'‘(\[]*([a-zà-öø-ÿ])/g;
   let cm: RegExpExecArray | null;
   while ((cm = capRegex.exec(text)) !== null) {
-    const boundaryPrefix = cm[1];
     const lowerLetter = cm[2];
     const letterIndex = cm.index + cm[0].length - lowerLetter.length;
-    if (boundaryPrefix) {
-      const textUpToLetter = text.slice(0, letterIndex);
-      if (!shouldAutoCapitalizeBeforeCaret(textUpToLetter)) {
-        continue;
-      }
-    } else if (letterIndex > 0) {
-      // Line start after newline
-      const textUpToLetter = text.slice(0, letterIndex);
-      if (!shouldAutoCapitalizeBeforeCaret(textUpToLetter)) {
-        continue;
-      }
+    const textUpToLetter = text.slice(0, letterIndex);
+    if (
+      !shouldAutoCapitalizeBeforeCaret(textUpToLetter, {
+        language: resolvedLang,
+        uiLanguage: resolvedLang,
+      })
+    ) {
+      continue;
     }
     // Extract full token to make sure it isn't in ignored words / URL
     const tokenAfter = text.slice(letterIndex).match(/^[A-Za-zÀ-ÖØ-öø-ÿ.]+/);
@@ -697,8 +956,8 @@ export function analyzeTextProofreading(
       original: lowerLetter,
       suggestion: lowerLetter.toLocaleUpperCase(),
       canApply: true,
-      reasonEn: 'Sentence or paragraph should start with a capital letter.',
-      reasonId: 'Awal kalimat atau paragraf sebaiknya diawali huruf kapital.',
+      reasonEn: 'Sentence, paragraph, or direct quotation should start with a capital letter.',
+      reasonId: 'Awal kalimat, paragraf, atau petikan langsung sebaiknya diawali huruf kapital.',
     });
   }
 

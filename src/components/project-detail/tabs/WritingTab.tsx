@@ -1558,6 +1558,8 @@ export const WritingTab: React.FC = () => {
                       autoCapitalizeEnabled={autoCapEnabled}
                       proofreadingEnabled={proofreadingEnabled}
                       effectiveProofLang={effectiveProofLang}
+                      languagePref={proofLangPref}
+                      uiLanguage={language === 'id' ? 'id' : 'en'}
                       placeholder={
                         language === 'id'
                           ? `Mulai menulis Bab ${chapter.chapterNumber}: ${chapter.title}...\n\nTulisan Anda disimpan sementara di browser saat mengetik. Tekan Simpan Bab atau Selesaikan Bab untuk menyimpannya permanen ke Cloudflare D1.`
