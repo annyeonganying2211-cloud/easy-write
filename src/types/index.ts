@@ -51,11 +51,13 @@ export interface Chapter {
   formatting?: ChapterFormatting;
   status: ChapterStatus;
   wordCount: number;
+  savedWordCount?: number;
   targetWordCount: number;
   completionPercentage: number;
   notes?: string;
   scenes: Scene[];
   lastUpdated: string;
+  lastSavedAt?: string;
   order: number;
 }
 
@@ -265,6 +267,10 @@ export interface UserSettings {
   bestLoginStreak?: number;
   bestWorkingStreak?: number;
   idleTimeoutMinutes?: number; // 0 = disabled, default 30
+  autoCapitalizeEnabled?: boolean;
+  proofreadingEnabled?: boolean;
+  proofreadingLanguage?: 'auto' | 'en' | 'id';
+  proofreadingIgnoredWords?: string[];
 }
 
 export type SecurityRiskLevel = 'low' | 'medium' | 'high';

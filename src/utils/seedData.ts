@@ -20,4 +20,8 @@ export const defaultUserSettings: UserSettings = {
     streak: true,
     chart: true,
   },
+  autoCapitalizeEnabled: true,
+  proofreadingEnabled: true,
+  proofreadingLanguage: 'auto',
+  proofreadingIgnoredWords: [],
 };

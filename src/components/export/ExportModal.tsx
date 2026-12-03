@@ -18,6 +18,8 @@ import {
 } from '../../utils/i18n';
 import { exportProjectToPdf } from '../../utils/pdfExporter';
 import { exportProjectToEpub } from '../../utils/epubExporter';
+import { downloadTextFile } from '../../utils/download';
+import { BackupRestoreModal } from './BackupRestoreModal';
 import {
   countActiveCustomizations,
   DEFAULT_EXPORT_CUSTOMIZATION,
@@ -121,11 +123,15 @@ export const ExportModal: React.FC = () => {
     projects,
     settings,
     exportWorkspaceData,
-    importWorkspaceData,
     showToast,
     language,
     t,
   } = useApp();
+
+  const [restoreModalPayload, setRestoreModalPayload] = useState<{
+    rawJson: string;
+    fileName: string;
+  } | null>(null);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>(
     exportTargetProject?.id || (projects[0]?.id ?? '')
@@ -340,27 +346,23 @@ export const ExportModal: React.FC = () => {
         };
 
     const jsonStr = JSON.stringify(payload, null, 2);
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${safeSlug}-${isDraftOnly ? 'draft-only' : 'full'}-${new Date()
-      .toISOString()
-      .slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      jsonStr,
+      `${safeSlug}-${isDraftOnly ? 'draft-only' : 'full'}-${new Date()
+        .toISOString()
+        .slice(0, 10)}.json`,
+      'application/json;charset=utf-8'
+    );
     showToast(t('export.storyJsonDownloaded'), 'success');
   };
 
   const handleDownloadJsonBackup = () => {
     const jsonStr = exportWorkspaceData();
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `easywrite-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      jsonStr,
+      `easywrite-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      'application/json;charset=utf-8'
+    );
     showToast(t('export.backupDownloaded'), 'success');
   };
 
@@ -369,24 +371,12 @@ export const ExportModal: React.FC = () => {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = async (evt) => {
-      const content = evt.target?.result as string;
-      const success = await importWorkspaceData(content);
-      if (success) {
-        showToast(
-          language === 'id'
-            ? 'Cadangan berhasil dipulihkan dan disinkronkan ke Cloudflare D1!'
-            : 'Backup restored and synced to Cloudflare D1!',
-          'success'
-        );
-      } else {
-        showToast(
-          language === 'id'
-            ? 'Gagal memulihkan cadangan. Periksa format file JSON.'
-            : 'Failed to import backup. Please check JSON format.',
-          'warning'
-        );
-      }
+    reader.onload = (evt) => {
+      const content = typeof evt.target?.result === 'string' ? evt.target.result : '';
+      setRestoreModalPayload({ rawJson: content, fileName: file.name });
+    };
+    reader.onerror = () => {
+      showToast(t('settings.backupInvalid'), 'warning');
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -413,6 +403,7 @@ export const ExportModal: React.FC = () => {
     .join(' ');
 
   return (
+    <>
     <div
       onClick={() => setIsExportOpen(false)}
       className="print-export-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs overflow-y-auto"
@@ -420,7 +411,7 @@ export const ExportModal: React.FC = () => {
       <style>{dynamicPrintCss}</style>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="print-export-dialog w-full max-w-4xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden my-8 max-h-[92vh] flex flex-col"
+        className="print-export-dialog w-full max-w-4xl bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden my-8 max-h-[92vh] max-h-[92dvh] flex flex-col"
         role="dialog"
         aria-modal="true"
         aria-label={t('export.title')}
@@ -510,7 +501,7 @@ export const ExportModal: React.FC = () => {
                 <select
                   value={projectToExport?.id || ''}
                   onChange={(e) => setSelectedProjectId(e.target.value)}
-                  className="px-3 py-1 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg font-medium text-neutral-900 dark:text-neutral-100"
+                  className="px-3 py-1 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg font-medium text-neutral-900 dark:text-neutral-100"
                 >
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -534,7 +525,7 @@ export const ExportModal: React.FC = () => {
                   <span>{t('export.restoreJson')}</span>
                   <input
                     type="file"
-                    accept=".json"
+                    accept=".json,application/json"
                     onChange={handleImportJsonFile}
                     className="hidden"
                   />
@@ -1536,5 +1527,12 @@ export const ExportModal: React.FC = () => {
         </div>
       </div>
     </div>
+    <BackupRestoreModal
+      isOpen={Boolean(restoreModalPayload)}
+      rawJson={restoreModalPayload?.rawJson || ''}
+      fileName={restoreModalPayload?.fileName}
+      onClose={() => setRestoreModalPayload(null)}
+    />
+    </>
   );
 };

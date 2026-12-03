@@ -58,10 +58,17 @@ import {
   deleteSnapshotD1Api,
   updateSettingsD1Api,
   importWorkspaceD1Api,
+  type ImportWorkspaceApiResult,
   resetServerWorkspaceApi,
   uploadImageApi,
   deleteImageApi,
 } from '../utils/api';
+import {
+  buildWorkspaceBackupPayload,
+  mapImageMetadataToBackupAsset,
+  parseAndValidateWorkspaceBackup,
+  type WorkspaceBackupImageAsset,
+} from '../utils/backup';
 import { defaultUserSettings } from '../utils/seedData';
 import {
   recalculateProjectProgress,
@@ -193,7 +200,12 @@ interface AppContextType {
 
   // Chapter Actions
   addChapter: (projectId: string, chapter: Partial<Chapter>) => Promise<void>;
-  updateChapter: (projectId: string, chapterId: string, updates: Partial<Chapter>) => Promise<void>;
+  updateChapter: (
+    projectId: string,
+    chapterId: string,
+    updates: Partial<Chapter>,
+    options?: { saveSource?: 'explicit-save' | 'finish-chapter' | 'meta' | 'restore' }
+  ) => Promise<void>;
   deleteChapter: (projectId: string, chapterId: string) => Promise<void>;
 
   // Chapter Version History Actions
@@ -269,7 +281,15 @@ interface AppContextType {
   // Settings & Backup
   updateSettings: (newSettings: Partial<UserSettings>) => Promise<void>;
   exportWorkspaceData: () => string;
-  importWorkspaceData: (jsonString: string) => Promise<boolean>;
+  importWorkspaceData: (
+    jsonString: string,
+    options?: {
+      mode?: 'merge' | 'replace';
+      conflictStrategy?: 'keep_both' | 'skip_existing' | 'overwrite';
+      confirmOverwrite?: boolean;
+      includeSettings?: boolean;
+    }
+  ) => Promise<ImportWorkspaceApiResult>;
   resetWorkspaceData: () => Promise<boolean>;
 
   // Images
@@ -291,6 +311,34 @@ const AppContext = createContext<AppContextType | undefined>(undefined);
 
 const THEME_STORAGE_KEY = 'easywrite_theme_preference';
 const LANGUAGE_STORAGE_KEY = 'easywrite_language';
+
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore Safari Private Browsing / storage quota restrictions
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage removal errors
+  }
+}
 
 function parseIsoMs(iso?: string | null): number {
   if (!iso) return 0;
@@ -323,9 +371,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [projects, setProjects] = useState<Project[]>([]);
   const [activities, setActivities] = useState<Activity[]>([]);
   const [snapshots, setSnapshots] = useState<ChapterSnapshot[]>([]);
+  const [imageAssets, setImageAssets] = useState<WorkspaceBackupImageAsset[]>([]);
   const [settings, setSettings] = useState<UserSettings>(() => {
     const saved = getLocalSettings();
-    const storedPref = localStorage.getItem(THEME_STORAGE_KEY) as ThemePreference | null;
+    const storedPref = safeStorageGet(THEME_STORAGE_KEY) as ThemePreference | null;
     const pref =
       storedPref || saved.themePreference || (saved.theme as ThemePreference) || 'system';
     return {
@@ -350,6 +399,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const snapshotsRef = useRef<ChapterSnapshot[]>(snapshots);
   snapshotsRef.current = snapshots;
 
+  const imageAssetsRef = useRef<WorkspaceBackupImageAsset[]>(imageAssets);
+  imageAssetsRef.current = imageAssets;
+
   const settingsRef = useRef<UserSettings>(settings);
   settingsRef.current = settings;
 
@@ -357,20 +409,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastFailedProjectRef = useRef<Project | null>(null);
   const recordedLoginKeyRef = useRef<string | null>(null);
   const recordedWorkKeyRef = useRef<string | null>(null);
-  const draftWordLogQueueRef = useRef<
-    Record<
-      string,
-      {
-        projectId: string;
-        projectName: string;
-        chapterNumber: number;
-        chapterTitle: string;
-        wordsAdded: number;
-        progressDelta: number;
-        timer: ReturnType<typeof setTimeout>;
-      }
-    >
-  >({});
 
   const [todayKey, setTodayKey] = useState<string>(() => toLocalDateKey());
 
@@ -394,9 +432,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Theme preference: 'light' | 'dark' | 'system'
   const [themePreference, setThemePreferenceState] = useState<ThemePreference>(() => {
-    const stored = localStorage.getItem(THEME_STORAGE_KEY) as ThemePreference | null;
+    const stored = safeStorageGet(THEME_STORAGE_KEY) as ThemePreference | null;
     if (stored === 'light' || stored === 'dark' || stored === 'system') return stored;
-    const legacy = localStorage.getItem('easywrite_theme');
+    const legacy = safeStorageGet('easywrite_theme');
     if (legacy === 'light' || legacy === 'dark') return legacy;
     return 'system';
   });
@@ -430,7 +468,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     themePreference === 'system' ? systemTheme : themePreference;
 
   const [language, setLanguageState] = useState<AppLanguage>(() => {
-    const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
+    const saved = safeStorageGet(LANGUAGE_STORAGE_KEY);
     return saved === 'id' ? 'id' : 'en';
   });
 
@@ -439,7 +477,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setLanguage = useCallback((lang: AppLanguage) => {
     setLanguageState(lang);
-    localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+    safeStorageSet(LANGUAGE_STORAGE_KEY, lang);
     document.documentElement.lang = lang;
   }, []);
 
@@ -529,11 +567,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const performSecureSignOut = useCallback(
     async (reason: 'manual' | 'idle_timeout' | 'session_revoked') => {
-      Object.values(draftWordLogQueueRef.current).forEach((entry) => {
-        clearTimeout(entry.timer);
-      });
-      draftWordLogQueueRef.current = {};
-
       if (reason !== 'session_revoked' && authUserRef.current) {
         await logoutSecuritySessionApi(reason);
       } else {
@@ -687,6 +720,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let loadedProjects = sortProjectsByUpdated(ws.projects);
     let loadedActivities = ws.activities;
     let loadedSnapshots = ws.snapshots;
+    let loadedImageAssets = Array.isArray(ws.imageAssets) ? ws.imageAssets : [];
 
     if (loadedProjects.length === 0) {
       const legacyFallbackMap = getUserLocalFallbackProjects(user.uid);
@@ -701,12 +735,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           projects: toMigrate,
           activities: [],
           snapshots: [],
+          mode: 'merge',
+          conflictStrategy: 'skip_existing',
           source: 'json_file',
         });
         const refreshed = await fetchWorkspaceD1Api();
         loadedProjects = sortProjectsByUpdated(refreshed.projects);
         loadedActivities = refreshed.activities;
         loadedSnapshots = refreshed.snapshots;
+        loadedImageAssets = Array.isArray(refreshed.imageAssets) ? refreshed.imageAssets : [];
         clearUserLocalFallbackProjects(user.uid);
       }
     }
@@ -726,11 +763,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     projectsRef.current = loadedProjects;
     activitiesRef.current = loadedActivities;
     snapshotsRef.current = loadedSnapshots;
+    imageAssetsRef.current = loadedImageAssets;
     settingsRef.current = mergedSettings;
 
     setProjects(loadedProjects);
     setActivities(loadedActivities);
     setSnapshots(loadedSnapshots);
+    setImageAssets(loadedImageAssets);
     setSettings(mergedSettings);
     saveLocalSettings(mergedSettings);
     setSaveStatus('saved');
@@ -804,18 +843,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [loadAuthenticatedWorkspace]);
 
   const signInWithGoogle = useCallback(async (): Promise<void> => {
-    const { url } = await fetchGoogleAuthUrlApi();
-
     const width = 540;
     const height = 680;
     const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
     const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
 
+    // Pre-open synchronously while user-gesture activation is fresh for macOS/iOS Safari
     const popup = window.open(
-      url,
+      'about:blank',
       'easywrite_google_oauth',
       `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,location=yes,status=no`
     );
+
+    let url: string;
+    try {
+      const authData = await fetchGoogleAuthUrlApi();
+      url = authData.url;
+    } catch (err) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
+      throw err;
+    }
 
     if (!popup || popup.closed) {
       if (window.top === window.self) {
@@ -827,6 +876,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? 'Popup login diblokir oleh browser. Izinkan popup untuk situs ini lalu coba lagi.'
           : 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.'
       );
+    }
+
+    try {
+      popup.location.replace(url);
+    } catch {
+      popup.location.href = url;
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -847,6 +902,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return (
             host === 'localhost' ||
             host === '127.0.0.1' ||
+            host.endsWith('.vercel.app') ||
             host.endsWith('.run.app') ||
             host.endsWith('.onrender.com')
           );
@@ -996,8 +1052,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (pref: ThemePreference) => {
       themePreferenceRef.current = pref;
       setThemePreferenceState(pref);
-      localStorage.setItem(THEME_STORAGE_KEY, pref);
-      localStorage.removeItem('easywrite_theme');
+      safeStorageSet(THEME_STORAGE_KEY, pref);
+      safeStorageRemove('easywrite_theme');
 
       const nextResolved: ResolvedTheme = pref === 'system' ? systemTheme : pref;
       const updated = { ...settingsRef.current, theme: nextResolved, themePreference: pref };
@@ -1017,7 +1073,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setThemePreference(next);
   }, [resolvedTheme, setThemePreference]);
 
-  // Image Uploader & Deleter (ImageKit via /server.ts + D1 ownership tracking)
+  // Image Uploader & Deleter (ImageKit via server + D1 ownership tracking)
   const uploadImage = useCallback(
     async (params: {
       file: File;
@@ -1041,6 +1097,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           entityId: params.entityId,
           altText: params.altText,
         });
+        const assetEntry = mapImageMetadataToBackupAsset({
+          ...result,
+          entityType: params.entityType,
+          entityId: params.entityId,
+          storageProvider: result.storageProvider || 'imagekit',
+        });
+        if (assetEntry) {
+          const nextAssets = [
+            assetEntry,
+            ...imageAssetsRef.current.filter((item) => item.id !== assetEntry.id),
+          ];
+          imageAssetsRef.current = nextAssets;
+          setImageAssets(nextAssets);
+        }
         showToast(
           languageRef.current === 'id' ? 'Gambar berhasil diunggah' : 'Image uploaded successfully',
           'success'
@@ -1457,10 +1527,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateChapter = useCallback(
-    async (projectId: string, chapterId: string, updates: Partial<Chapter>) => {
+    async (
+      projectId: string,
+      chapterId: string,
+      updates: Partial<Chapter>,
+      options?: { saveSource?: 'explicit-save' | 'finish-chapter' | 'meta' | 'restore' }
+    ) => {
       const proj = projectsRef.current.find((p) => p.id === projectId);
       if (!proj) return;
 
+      const nowIso = new Date().toISOString();
       const oldChapterWordSum = (proj.chapters || []).reduce(
         (sum, ch) => sum + (ch.wordCount || 0),
         0
@@ -1468,10 +1544,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const updatedChapters = (proj.chapters || []).map((ch) => {
         if (ch.id === chapterId) {
+          const isContentSaved =
+            updates.content !== undefined ||
+            options?.saveSource === 'explicit-save' ||
+            options?.saveSource === 'finish-chapter' ||
+            options?.saveSource === 'restore';
+
           const nextCh: Chapter = {
             ...ch,
             ...updates,
-            lastUpdated: new Date().toISOString(),
+            lastUpdated: nowIso,
+            ...(isContentSaved ? { lastSavedAt: updates.lastSavedAt || nowIso } : {}),
           };
 
           if (updates.content !== undefined) {
@@ -1480,6 +1563,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             nextCh.wordCount = Math.max(0, Number(updates.wordCount) || 0);
           }
 
+          nextCh.savedWordCount = nextCh.wordCount;
           nextCh.targetWordCount = Math.max(0, Number(nextCh.targetWordCount) || 0);
           nextCh.completionPercentage = calculateExactPercentage(
             nextCh.wordCount,
@@ -1509,54 +1593,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (recomputed.overallCompleteness - proj.overallCompleteness).toFixed(1)
       );
 
-      if (updates.status === 'Draft complete' || updates.status === 'Final') {
+      if (
+        options?.saveSource === 'finish-chapter' ||
+        updates.status === 'Draft complete' ||
+        updates.status === 'Final'
+      ) {
         await recordActivity({
           id: generateStableId('act'),
           projectId,
           projectName: proj.title,
-          timestamp: new Date().toISOString(),
+          timestamp: nowIso,
           action: `Completed Chapter ${targetCh?.chapterNumber || ''}: ${targetCh?.title || ''}`,
           objectType: 'chapter',
           objectTitle: targetCh?.title,
           wordsAdded: Math.max(0, wordDelta),
           progressDelta,
         });
-      } else if (wordDelta > 0 && targetCh) {
-        const queueKey = `${projectId}:${chapterId}`;
-        const existingQueued = draftWordLogQueueRef.current[queueKey];
-        if (existingQueued) {
-          clearTimeout(existingQueued.timer);
-        }
-        const totalDelta = (existingQueued?.wordsAdded || 0) + wordDelta;
-        const totalProgressDelta = Number(
-          ((existingQueued?.progressDelta || 0) + progressDelta).toFixed(1)
-        );
-        const timer = setTimeout(() => {
-          const entry = draftWordLogQueueRef.current[queueKey];
-          if (!entry) return;
-          delete draftWordLogQueueRef.current[queueKey];
-          void recordActivity({
-            id: generateStableId('act'),
-            projectId: entry.projectId,
-            projectName: entry.projectName,
-            timestamp: new Date().toISOString(),
-            action: `Drafted Chapter ${entry.chapterNumber}: ${entry.chapterTitle}`,
-            objectType: 'wordcount',
-            objectTitle: entry.chapterTitle,
-            wordsAdded: entry.wordsAdded,
-            progressDelta: entry.progressDelta,
-          });
-        }, 15000);
-
-        draftWordLogQueueRef.current[queueKey] = {
+      } else if (options?.saveSource === 'explicit-save' && targetCh && wordDelta !== 0) {
+        await recordActivity({
+          id: generateStableId('act'),
           projectId,
           projectName: proj.title,
-          chapterNumber: targetCh.chapterNumber,
-          chapterTitle: targetCh.title,
-          wordsAdded: totalDelta,
-          progressDelta: totalProgressDelta,
-          timer,
-        };
+          timestamp: nowIso,
+          action: `Saved Chapter ${targetCh.chapterNumber}: ${targetCh.title}`,
+          objectType: 'chapter',
+          objectTitle: targetCh.title,
+          wordsAdded: Math.max(0, wordDelta),
+          progressDelta,
+        });
       }
     },
     [updateProject, recordActivity]
@@ -1771,12 +1835,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const restoredFormatting = normalizeChapterFormatting(snapshot.formatting);
       const restoredWords = countWords(snapshot.content);
 
-      await updateChapter(projectId, chapterId, {
-        content: snapshot.content,
-        contentHtml: restoredHtml,
-        formatting: restoredFormatting,
-        wordCount: restoredWords,
-      });
+      await updateChapter(
+        projectId,
+        chapterId,
+        {
+          content: snapshot.content,
+          contentHtml: restoredHtml,
+          formatting: restoredFormatting,
+          wordCount: restoredWords,
+        },
+        { saveSource: 'restore' }
+      );
 
       showToast(translate(languageRef.current, 'history.snapshotRestoredToast'), 'success');
       return true;
@@ -2440,65 +2509,78 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const exportWorkspaceData = useCallback(() => {
-    const data = {
-      app: 'easywrite',
-      version: '2.1.0',
-      exportedAt: new Date().toISOString(),
-      data: {
-        projects: projectsRef.current,
-        activities: activitiesRef.current,
-        snapshots: snapshotsRef.current,
-        settings: settingsRef.current,
-      },
-    };
+    const payload = buildWorkspaceBackupPayload({
+      projects: projectsRef.current,
+      activities: activitiesRef.current,
+      snapshots: snapshotsRef.current,
+      settings: settingsRef.current,
+      imageAssets: imageAssetsRef.current,
+    });
     if (authUser) {
       void recordSecurityAuditApi('backup_json_exported', {
         projectCount: projectsRef.current.length,
         snapshotCount: snapshotsRef.current.length,
+        imageAssetCount: imageAssetsRef.current.length,
       }).then(() => refreshSecurityOverview());
     }
-    return JSON.stringify(data, null, 2);
+    return JSON.stringify(payload, null, 2);
   }, [authUser, refreshSecurityOverview]);
 
   const importWorkspaceData = useCallback(
-    async (jsonString: string): Promise<boolean> => {
-      if (!authUser) return false;
+    async (
+      jsonString: string,
+      options?: {
+        mode?: 'merge' | 'replace';
+        conflictStrategy?: 'keep_both' | 'skip_existing' | 'overwrite';
+        confirmOverwrite?: boolean;
+        includeSettings?: boolean;
+      }
+    ): Promise<ImportWorkspaceApiResult> => {
+      if (!authUser) {
+        return { ok: false, error: 'Authentication required.' };
+      }
+
+      const validated = parseAndValidateWorkspaceBackup(jsonString);
+      if (!validated.ok) {
+        return {
+          ok: false,
+          code: validated.code,
+          error: validated.error,
+          errorId: validated.errorId,
+        };
+      }
+
       try {
-        const parsed = JSON.parse(jsonString);
-        const rawProjects = Array.isArray(parsed?.data?.projects)
-          ? (parsed.data.projects as Project[])
-          : Array.isArray(parsed?.projects)
-          ? (parsed.projects as Project[])
-          : null;
-        if (!rawProjects) return false;
-
-        const rawSnapshots = Array.isArray(parsed?.data?.snapshots)
-          ? (parsed.data.snapshots as ChapterSnapshot[])
-          : Array.isArray(parsed?.snapshots)
-          ? (parsed.snapshots as ChapterSnapshot[])
-          : [];
-        const rawActivities = Array.isArray(parsed?.data?.activities)
-          ? (parsed.data.activities as Activity[])
-          : Array.isArray(parsed?.activities)
-          ? (parsed.activities as Activity[])
-          : [];
-        const rawSettings = parsed?.data?.settings || parsed?.settings || undefined;
-
-        const ok = await importWorkspaceD1Api({
-          projects: rawProjects,
-          activities: rawActivities,
-          snapshots: rawSnapshots,
-          settings: rawSettings,
+        const result = await importWorkspaceD1Api({
+          schema: 'easywrite-workspace-backup',
+          app: 'easywrite',
+          version: 2,
+          exportedAt: validated.summary.exportedAt || new Date().toISOString(),
+          projects: validated.data.projects,
+          activities: validated.data.activities,
+          snapshots: validated.data.snapshots,
+          imageAssets: validated.data.imageAssets,
+          settings: validated.data.settings,
+          mode: options?.mode || 'merge',
+          conflictStrategy: options?.conflictStrategy || 'keep_both',
+          confirmOverwrite: options?.confirmOverwrite === true,
+          includeSettings: options?.includeSettings !== false,
           source: 'json_file',
         });
-        if (!ok) return false;
+
+        if (!result.ok) {
+          return result;
+        }
 
         await reloadWorkspaceFromD1(authUser);
         void refreshSecurityOverview();
-        return true;
-      } catch (err) {
+        return result;
+      } catch (err: any) {
         console.error('Workspace import failed:', err);
-        return false;
+        return {
+          ok: false,
+          error: err?.message || 'Failed to restore workspace backup.',
+        };
       }
     },
     [authUser, reloadWorkspaceFromD1, refreshSecurityOverview]
@@ -2506,10 +2588,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Called ONLY after user confirms destructive Reset ConfirmModal in GlobalSettingsView
   const resetWorkspaceData = useCallback(async (): Promise<boolean> => {
-    Object.values(draftWordLogQueueRef.current).forEach((entry) => {
-      clearTimeout(entry.timer);
-    });
-    draftWordLogQueueRef.current = {};
     recordedLoginKeyRef.current = null;
     recordedWorkKeyRef.current = null;
 
@@ -2539,11 +2617,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     projectsRef.current = [];
     activitiesRef.current = [];
     snapshotsRef.current = [];
+    imageAssetsRef.current = [];
     settingsRef.current = resetSettings;
 
     setProjects([]);
     setActivities([]);
     setSnapshots([]);
+    setImageAssets([]);
     setLastUndoneActivity(null);
     setActiveProjectId(null);
     setActiveProjectTab('overview');

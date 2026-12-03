@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useApp } from '../../../context/AppContext';
 import { Chapter, ChapterFormatting, ChapterStatus, Scene } from '../../../types';
 import { StatusBadge } from '../../common/StatusBadge';
 import { ProgressBar } from '../../common/ProgressBar';
 import { ConfirmModal } from '../../common/ConfirmModal';
 import { NumericInput } from '../../common/NumericInput';
-import { RichDraftEditor } from './RichDraftEditor';
+import { RichDraftEditor, RichDraftEditorHandle } from './RichDraftEditor';
 import { ChapterVersionHistoryModal } from './ChapterVersionHistoryModal';
 import {
   countWords,
@@ -22,6 +22,18 @@ import {
   sanitizeRichHtml,
 } from '../../../utils/richText';
 import {
+  clearTempChapterDraft,
+  listTempChapterDraftsForProject,
+  loadTempChapterDraft,
+  saveTempChapterDraft,
+} from '../../../utils/draftStorage';
+import {
+  analyzeTextProofreading,
+  ProofreadLanguagePref,
+  ProofreadSuggestion,
+  resolveProofreadingLanguage,
+} from '../../../utils/editorAssist';
+import {
   Plus,
   Trash2,
   Edit2,
@@ -34,28 +46,37 @@ import {
   X,
   PenTool,
   Check,
+  CheckCircle2,
   Loader2,
   Maximize2,
   Minimize2,
   GitBranch,
   ArrowUpRight,
   History,
+  RotateCcw,
+  SpellCheck,
+  BookPlus,
+  EyeOff,
+  Type,
+  AlertCircle,
 } from 'lucide-react';
 
 export const WritingTab: React.FC = () => {
   const {
     authUser,
     activeProject,
+    settings,
+    updateSettings,
     addChapter,
     updateChapter,
     deleteChapter,
-    getChapterSnapshots,
     createChapterSnapshot,
     setIsAutoInputOpen,
     setActiveProjectTab,
     selectedChapterId,
     setSelectedChapterId,
     saveStatus,
+    showToast,
     language,
     t,
   } = useApp();
@@ -67,46 +88,33 @@ export const WritingTab: React.FC = () => {
   const [historyChapterId, setHistoryChapterId] = useState<string | null>(null);
   const [isTallDraftEditor, setIsTallDraftEditor] = useState(false);
 
-  // Live chapter drafts (plain text, sanitized HTML, and formatting settings)
+  // Temporary local draft state (browser-only until explicit Save Chapter or Finish Chapter)
   const [draftsById, setDraftsById] = useState<Record<string, string>>({});
   const [draftHtmlById, setDraftHtmlById] = useState<Record<string, string>>({});
   const [formattingById, setFormattingById] = useState<Record<string, ChapterFormatting>>({});
   const [migratedFromNotesIds, setMigratedFromNotesIds] = useState<Record<string, boolean>>({});
   const [dirtyChapterIds, setDirtyChapterIds] = useState<Record<string, boolean>>({});
+  const [recoveredTempIds, setRecoveredTempIds] = useState<Record<string, boolean>>({});
   const [savingChapterId, setSavingChapterId] = useState<string | null>(null);
 
+  // Proofreading suggestions panel state (on-demand + live inspect when open)
+  const [proofPanelChapterId, setProofPanelChapterId] = useState<string | null>(null);
+  const [ignoredSuggestionKeys, setIgnoredSuggestionKeys] = useState<Record<string, boolean>>({});
+
+  const richEditorRefs = useRef<Record<string, RichDraftEditorHandle | null>>({});
   const draftsRef = useRef<Record<string, string>>(draftsById);
   draftsRef.current = draftsById;
   const draftHtmlRef = useRef<Record<string, string>>(draftHtmlById);
   draftHtmlRef.current = draftHtmlById;
   const formattingRef = useRef<Record<string, ChapterFormatting>>(formattingById);
   formattingRef.current = formattingById;
-  const migratedNotesRef = useRef<Record<string, boolean>>(migratedFromNotesIds);
-  migratedNotesRef.current = migratedFromNotesIds;
   const dirtyRef = useRef<Record<string, boolean>>(dirtyChapterIds);
   dirtyRef.current = dirtyChapterIds;
-  const draftTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const tempSaveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const activeProjectRef = useRef(activeProject);
   activeProjectRef.current = activeProject;
-  const updateChapterRef = useRef(updateChapter);
-  updateChapterRef.current = updateChapter;
-  const createChapterSnapshotRef = useRef(createChapterSnapshot);
-  createChapterSnapshotRef.current = createChapterSnapshot;
-  const getChapterSnapshotsRef = useRef(getChapterSnapshots);
-  getChapterSnapshotsRef.current = getChapterSnapshots;
   const authUserRef = useRef(authUser);
   authUserRef.current = authUser;
-  const sessionSnapshotTrackerRef = useRef<
-    Record<
-      string,
-      {
-        capturedBaseline: boolean;
-        lastAutoAt: number;
-        lastAutoWords: number;
-        lastAutoContent: string;
-      }
-    >
-  >({});
 
   // New chapter form state
   const [newTitle, setNewTitle] = useState('');
@@ -128,51 +136,101 @@ export const WritingTab: React.FC = () => {
   const [sceneSummary, setSceneSummary] = useState('');
   const [sceneWords, setSceneWords] = useState<number>(0);
 
-  const resolveChapterInitialHtml = useCallback((ch: Chapter): { html: string; text: string; fromNotes: boolean } => {
-    if (ch.contentHtml && extractPlainTextFromHtml(ch.contentHtml).length > 0) {
-      const safeHtml = sanitizeRichHtml(ch.contentHtml);
-      return {
-        html: safeHtml,
-        text: ch.content && ch.content.trim() ? ch.content : extractPlainTextFromHtml(safeHtml),
-        fromNotes: false,
-      };
-    }
-    if (ch.content && ch.content.trim().length > 0) {
-      return {
-        html: plainTextToRichHtml(ch.content),
-        text: ch.content,
-        fromNotes: false,
-      };
-    }
-    // If a saved draft was previously stored in chapter.notes while content was empty,
-    // keep it directly inside the writing section instead of separated as an author note.
-    if (ch.notes && ch.notes.trim().length > 0) {
-      return {
-        html: plainTextToRichHtml(ch.notes),
-        text: ch.notes,
-        fromNotes: true,
-      };
-    }
-    return { html: '', text: '', fromNotes: false };
-  }, []);
+  const autoCapEnabled = settings.autoCapitalizeEnabled ?? true;
+  const proofreadingEnabled = settings.proofreadingEnabled ?? true;
+  const proofLangPref: ProofreadLanguagePref = settings.proofreadingLanguage || 'auto';
 
-  // Keep non-dirty drafts & formatting synced with latest Cloudflare D1 project chapters
+  const protectedProperNouns = useMemo(() => {
+    if (!activeProject) return [] as string[];
+    const nouns: string[] = [];
+    for (const char of activeProject.characters || []) {
+      if (char.name) nouns.push(char.name);
+      if (char.nickname) nouns.push(char.nickname);
+    }
+    for (const entry of activeProject.worldbuilding || []) {
+      if (entry.title) nouns.push(entry.title);
+    }
+    if (settings.authorName) nouns.push(settings.authorName);
+    if (settings.penName) nouns.push(settings.penName);
+    return nouns;
+  }, [activeProject, settings.authorName, settings.penName]);
+
+  const resolveChapterSavedDraft = useCallback(
+    (ch: Chapter): { html: string; text: string; fromNotes: boolean } => {
+      if (ch.contentHtml && extractPlainTextFromHtml(ch.contentHtml).length > 0) {
+        const safeHtml = sanitizeRichHtml(ch.contentHtml);
+        return {
+          html: safeHtml,
+          text:
+            ch.content && ch.content.trim()
+              ? ch.content
+              : extractPlainTextFromHtml(safeHtml),
+          fromNotes: false,
+        };
+      }
+      if (ch.content && ch.content.trim().length > 0) {
+        return {
+          html: plainTextToRichHtml(ch.content),
+          text: ch.content,
+          fromNotes: false,
+        };
+      }
+      if (ch.notes && ch.notes.trim().length > 0) {
+        return {
+          html: plainTextToRichHtml(ch.notes),
+          text: ch.notes,
+          fromNotes: true,
+        };
+      }
+      return { html: '', text: '', fromNotes: false };
+    },
+    []
+  );
+
+  // Sync non-dirty chapters from D1 AND automatically recover any unsaved local temp drafts
   useEffect(() => {
     if (!activeProject) return;
+    const uid = authUser?.uid;
+    const tempMap = listTempChapterDraftsForProject(uid, activeProject.id);
+
     const nextText: Record<string, string> = {};
     const nextHtml: Record<string, string> = {};
     const nextFmt: Record<string, ChapterFormatting> = {};
     const nextMigrated: Record<string, boolean> = {};
+    const nextDirty: Record<string, boolean> = {};
+    const nextRecovered: Record<string, boolean> = {};
 
     for (const ch of activeProject.chapters || []) {
-      if (!dirtyRef.current[ch.id]) {
-        const resolved = resolveChapterInitialHtml(ch);
-        nextText[ch.id] = resolved.text;
-        nextHtml[ch.id] = resolved.html;
-        nextFmt[ch.id] = normalizeChapterFormatting(ch.formatting);
-        if (resolved.fromNotes) {
-          nextMigrated[ch.id] = true;
+      if (dirtyRef.current[ch.id]) {
+        continue;
+      }
+
+      const saved = resolveChapterSavedDraft(ch);
+      const savedFmt = normalizeChapterFormatting(ch.formatting);
+      const temp = tempMap[ch.id] || loadTempChapterDraft(uid, activeProject.id, ch.id);
+
+      const tempDiffersFromSaved =
+        Boolean(temp) &&
+        (temp!.content !== saved.text ||
+          temp!.contentHtml !== saved.html ||
+          JSON.stringify(normalizeChapterFormatting(temp!.formatting)) !==
+            JSON.stringify(savedFmt));
+
+      if (temp && tempDiffersFromSaved) {
+        nextText[ch.id] = temp.content;
+        nextHtml[ch.id] = temp.contentHtml || plainTextToRichHtml(temp.content);
+        nextFmt[ch.id] = normalizeChapterFormatting(temp.formatting || savedFmt);
+        nextDirty[ch.id] = true;
+        nextRecovered[ch.id] = true;
+        if (saved.fromNotes) nextMigrated[ch.id] = true;
+      } else {
+        if (temp && !tempDiffersFromSaved) {
+          clearTempChapterDraft(uid, activeProject.id, ch.id);
         }
+        nextText[ch.id] = saved.text;
+        nextHtml[ch.id] = saved.html;
+        nextFmt[ch.id] = savedFmt;
+        if (saved.fromNotes) nextMigrated[ch.id] = true;
       }
     }
 
@@ -180,7 +238,14 @@ export const WritingTab: React.FC = () => {
     setDraftHtmlById((prev) => ({ ...prev, ...nextHtml }));
     setFormattingById((prev) => ({ ...prev, ...nextFmt }));
     setMigratedFromNotesIds((prev) => ({ ...prev, ...nextMigrated }));
-  }, [activeProject?.id, activeProject?.chapters, resolveChapterInitialHtml]);
+    if (Object.keys(nextDirty).length > 0) {
+      dirtyRef.current = { ...dirtyRef.current, ...nextDirty };
+      setDirtyChapterIds((prev) => ({ ...prev, ...nextDirty }));
+    }
+    if (Object.keys(nextRecovered).length > 0) {
+      setRecoveredTempIds((prev) => ({ ...prev, ...nextRecovered }));
+    }
+  }, [activeProject?.id, activeProject?.chapters, authUser?.uid, resolveChapterSavedDraft]);
 
   // Auto-expand chapter when jumped here from a linked plot beat
   useEffect(() => {
@@ -193,167 +258,218 @@ export const WritingTab: React.FC = () => {
     }
   }, [selectedChapterId, activeProject, setSelectedChapterId]);
 
-  const flushChapterDraft = useCallback(async (chapterId: string) => {
-    const timer = draftTimersRef.current[chapterId];
+  // Write temporary active-session draft ONLY to browser storage (never writes D1 per keystroke)
+  const flushTempStorageSync = useCallback((chapterId: string) => {
+    const timer = tempSaveTimersRef.current[chapterId];
     if (timer) {
       clearTimeout(timer);
-      delete draftTimersRef.current[chapterId];
+      delete tempSaveTimersRef.current[chapterId];
     }
+    const proj = activeProjectRef.current;
+    if (!proj || !dirtyRef.current[chapterId]) return;
 
-    if (!dirtyRef.current[chapterId] || !activeProjectRef.current) return;
-
-    const projectId = activeProjectRef.current.id;
-    const existingChapter = (activeProjectRef.current.chapters || []).find(
-      (c) => c.id === chapterId
-    );
-    const previousSavedContent = existingChapter?.content?.trim()
-      ? existingChapter.content
-      : existingChapter?.notes?.trim()
-      ? existingChapter.notes
-      : '';
-    const previousSavedHtml = existingChapter?.contentHtml || '';
-    const previousSavedFormatting = normalizeChapterFormatting(existingChapter?.formatting);
-    const previousSavedAt = existingChapter?.lastUpdated;
-    const chapterTitle = existingChapter?.title;
-
-    const latestContent = draftsRef.current[chapterId] ?? '';
-    const latestHtml = sanitizeRichHtml(draftHtmlRef.current[chapterId] ?? '');
-    const latestFormatting = normalizeChapterFormatting(formattingRef.current[chapterId]);
-    const shouldClearMigratedNotes = !!migratedNotesRef.current[chapterId];
-    const autoWords = countWords(latestContent);
-
-    dirtyRef.current = { ...dirtyRef.current, [chapterId]: false };
-    setDirtyChapterIds((prev) => ({ ...prev, [chapterId]: false }));
-    setSavingChapterId(chapterId);
-
-    try {
-      await updateChapterRef.current(projectId, chapterId, {
-        content: latestContent,
-        contentHtml: latestHtml,
-        formatting: latestFormatting,
-        wordCount: autoWords,
-        ...(shouldClearMigratedNotes ? { notes: '' } : {}),
-      });
-      if (shouldClearMigratedNotes) {
-        migratedNotesRef.current = { ...migratedNotesRef.current, [chapterId]: false };
-        setMigratedFromNotesIds((prev) => ({ ...prev, [chapterId]: false }));
-      }
-
-      // Automatic session version snapshotting (non-blocking)
-      const uid = authUserRef.current?.uid;
-      if (uid) {
-        void (async () => {
-          const trackerKey = `${projectId}:${chapterId}`;
-          const tracker =
-            sessionSnapshotTrackerRef.current[trackerKey] || {
-              capturedBaseline: false,
-              lastAutoAt: 0,
-              lastAutoWords: countWords(previousSavedContent),
-              lastAutoContent: previousSavedContent,
-            };
-
-          let savedPreviousBaseline = false;
-          if (!tracker.capturedBaseline) {
-            tracker.capturedBaseline = true;
-            sessionSnapshotTrackerRef.current[trackerKey] = tracker;
-
-            // Preserve the previous session's version before it is overwritten in this session
-            if (
-              previousSavedContent.trim().length > 0 &&
-              previousSavedContent !== latestContent
-            ) {
-              try {
-                const recent = getChapterSnapshotsRef.current(projectId, chapterId);
-                const latestExisting = recent[0];
-                if (!latestExisting || latestExisting.content !== previousSavedContent) {
-                  await createChapterSnapshotRef.current(projectId, chapterId, {
-                    source: 'auto',
-                    silent: true,
-                    overrideChapter: {
-                      title: chapterTitle,
-                      content: previousSavedContent,
-                      contentHtml:
-                        previousSavedHtml.trim().length > 0
-                          ? previousSavedHtml
-                          : plainTextToRichHtml(previousSavedContent),
-                      formatting: previousSavedFormatting,
-                      wordCount: countWords(previousSavedContent),
-                      savedAt: previousSavedAt || new Date().toISOString(),
-                    },
-                  });
-                  savedPreviousBaseline = true;
-                }
-              } catch (err) {
-                console.error('Auto-snapshot baseline check failed:', err);
-              }
-            }
-          }
-
-          const now = Date.now();
-          const elapsedMs = now - tracker.lastAutoAt;
-          const wordsChanged = Math.abs(autoWords - tracker.lastAutoWords);
-          const shouldTakeSessionSnapshot =
-            latestContent.trim().length > 0 &&
-            latestContent !== tracker.lastAutoContent &&
-            ((!savedPreviousBaseline && tracker.lastAutoAt === 0 && autoWords >= 20) ||
-              elapsedMs >= 10 * 60 * 1000 ||
-              wordsChanged >= 150);
-
-          if (shouldTakeSessionSnapshot) {
-            tracker.lastAutoAt = now;
-            tracker.lastAutoWords = autoWords;
-            tracker.lastAutoContent = latestContent;
-            sessionSnapshotTrackerRef.current[trackerKey] = tracker;
-
-            await createChapterSnapshotRef.current(projectId, chapterId, {
-              source: 'auto',
-              silent: true,
-              overrideChapter: {
-                title: chapterTitle,
-                content: latestContent,
-                contentHtml: latestHtml,
-                formatting: latestFormatting,
-                wordCount: autoWords,
-              },
-            });
-          } else {
-            sessionSnapshotTrackerRef.current[trackerKey] = tracker;
-          }
-        })();
-      }
-    } catch {
-      dirtyRef.current = { ...dirtyRef.current, [chapterId]: true };
-      setDirtyChapterIds((prev) => ({ ...prev, [chapterId]: true }));
-    } finally {
-      setSavingChapterId((curr) => (curr === chapterId ? null : curr));
-    }
+    const existingCh = (proj.chapters || []).find((c) => c.id === chapterId);
+    saveTempChapterDraft(authUserRef.current?.uid, {
+      projectId: proj.id,
+      chapterId,
+      content: draftsRef.current[chapterId] ?? '',
+      contentHtml: sanitizeRichHtml(draftHtmlRef.current[chapterId] ?? ''),
+      formatting: normalizeChapterFormatting(formattingRef.current[chapterId]),
+      baseSavedAt: existingCh?.lastSavedAt || existingCh?.lastUpdated,
+    });
   }, []);
 
-  const scheduleDraftSave = useCallback(
+  const scheduleTempDraftSave = useCallback(
     (chapterId: string) => {
       dirtyRef.current = { ...dirtyRef.current, [chapterId]: true };
-      setDirtyChapterIds((prev) => ({ ...prev, [chapterId]: true }));
+      setDirtyChapterIds((prev) => (prev[chapterId] ? prev : { ...prev, [chapterId]: true }));
 
-      if (draftTimersRef.current[chapterId]) {
-        clearTimeout(draftTimersRef.current[chapterId]);
+      if (tempSaveTimersRef.current[chapterId]) {
+        clearTimeout(tempSaveTimersRef.current[chapterId]);
       }
 
-      draftTimersRef.current[chapterId] = setTimeout(() => {
-        flushChapterDraft(chapterId);
-      }, 2500);
+      tempSaveTimersRef.current[chapterId] = setTimeout(() => {
+        flushTempStorageSync(chapterId);
+      }, 220);
     },
-    [flushChapterDraft]
+    [flushTempStorageSync]
+  );
+
+  // Flush temporary browser storage on pagehide / visibilitychange / unmount (never calls D1)
+  useEffect(() => {
+    const flushAllTemp = () => {
+      Object.values(tempSaveTimersRef.current).forEach((timer) => clearTimeout(timer));
+      tempSaveTimersRef.current = {};
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      for (const chId of Object.keys(dirtyRef.current)) {
+        if (!dirtyRef.current[chId]) continue;
+        const existingCh = (proj.chapters || []).find((c) => c.id === chId);
+        saveTempChapterDraft(authUserRef.current?.uid, {
+          projectId: proj.id,
+          chapterId: chId,
+          content: draftsRef.current[chId] ?? '',
+          contentHtml: sanitizeRichHtml(draftHtmlRef.current[chId] ?? ''),
+          formatting: normalizeChapterFormatting(formattingRef.current[chId]),
+          baseSavedAt: existingCh?.lastSavedAt || existingCh?.lastUpdated,
+        });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushAllTemp();
+      }
+    };
+
+    window.addEventListener('pagehide', flushAllTemp);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushAllTemp);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flushAllTemp();
+    };
+  }, []);
+
+  // Explicit D1 save / Finish Chapter workflow
+  const commitChapterToD1 = useCallback(
+    async (chapterId: string, options?: { finishChapter?: boolean }) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      const chapter = (proj.chapters || []).find((c) => c.id === chapterId);
+      if (!chapter) return;
+
+      const timer = tempSaveTimersRef.current[chapterId];
+      if (timer) {
+        clearTimeout(timer);
+        delete tempSaveTimersRef.current[chapterId];
+      }
+
+      const latestContent = draftsRef.current[chapterId] ?? resolveChapterSavedDraft(chapter).text;
+      const latestHtml = sanitizeRichHtml(
+        draftHtmlRef.current[chapterId] ?? resolveChapterSavedDraft(chapter).html
+      );
+      const latestFormatting = normalizeChapterFormatting(
+        formattingRef.current[chapterId] ?? chapter.formatting
+      );
+      const savedWordCount = countWords(latestContent);
+      const shouldClearMigratedNotes = Boolean(migratedFromNotesIds[chapterId]);
+      const isFinishing = Boolean(options?.finishChapter);
+      const nextStatus: ChapterStatus = isFinishing
+        ? chapter.status === 'Final'
+          ? 'Final'
+          : 'Draft complete'
+        : chapter.status;
+
+      setSavingChapterId(chapterId);
+      try {
+        await updateChapter(
+          proj.id,
+          chapterId,
+          {
+            content: latestContent,
+            contentHtml: latestHtml,
+            formatting: latestFormatting,
+            wordCount: savedWordCount,
+            savedWordCount,
+            lastSavedAt: new Date().toISOString(),
+            ...(isFinishing ? { status: nextStatus } : {}),
+            ...(shouldClearMigratedNotes ? { notes: '' } : {}),
+          },
+          { saveSource: isFinishing ? 'finish-chapter' : 'explicit-save' }
+        );
+
+        clearTempChapterDraft(authUserRef.current?.uid, proj.id, chapterId);
+        dirtyRef.current = { ...dirtyRef.current, [chapterId]: false };
+        setDirtyChapterIds((prev) => ({ ...prev, [chapterId]: false }));
+        setRecoveredTempIds((prev) => ({ ...prev, [chapterId]: false }));
+        if (shouldClearMigratedNotes) {
+          setMigratedFromNotesIds((prev) => ({ ...prev, [chapterId]: false }));
+        }
+
+        // Create one clean milestone snapshot ONLY when finishing a chapter
+        if (isFinishing && latestContent.trim().length > 0) {
+          void createChapterSnapshot(proj.id, chapterId, {
+            source: 'manual',
+            silent: true,
+            label:
+              language === 'id'
+                ? `Bab ${chapter.chapterNumber} Selesai (${savedWordCount.toLocaleString('id-ID')} kata)`
+                : `Completed Chapter ${chapter.chapterNumber} (${savedWordCount.toLocaleString()} words)`,
+            overrideChapter: {
+              title: chapter.title,
+              content: latestContent,
+              contentHtml: latestHtml,
+              formatting: latestFormatting,
+              wordCount: savedWordCount,
+            },
+          });
+        }
+
+        const formattedWords = savedWordCount.toLocaleString(
+          language === 'id' ? 'id-ID' : 'en-US'
+        );
+        showToast(
+          isFinishing
+            ? `${t('writing.chapterFinishedToast')} (${formattedWords} ${t('common.words')})`
+            : `${t('writing.chapterSavedToast')} (${formattedWords} ${t('common.words')})`,
+          'success'
+        );
+      } catch {
+        // Re-persist to temp local storage so nothing is ever lost on network error
+        flushTempStorageSync(chapterId);
+      } finally {
+        setSavingChapterId((curr) => (curr === chapterId ? null : curr));
+      }
+    },
+    [
+      createChapterSnapshot,
+      flushTempStorageSync,
+      language,
+      migratedFromNotesIds,
+      resolveChapterSavedDraft,
+      showToast,
+      t,
+      updateChapter,
+    ]
+  );
+
+  const handleDiscardUnsavedDraft = useCallback(
+    (chapter: Chapter) => {
+      if (!activeProject) return;
+      const timer = tempSaveTimersRef.current[chapter.id];
+      if (timer) {
+        clearTimeout(timer);
+        delete tempSaveTimersRef.current[chapter.id];
+      }
+      clearTempChapterDraft(authUser?.uid, activeProject.id, chapter.id);
+
+      const saved = resolveChapterSavedDraft(chapter);
+      const savedFmt = normalizeChapterFormatting(chapter.formatting);
+
+      dirtyRef.current = { ...dirtyRef.current, [chapter.id]: false };
+      setDirtyChapterIds((prev) => ({ ...prev, [chapter.id]: false }));
+      setRecoveredTempIds((prev) => ({ ...prev, [chapter.id]: false }));
+
+      draftsRef.current = { ...draftsRef.current, [chapter.id]: saved.text };
+      draftHtmlRef.current = { ...draftHtmlRef.current, [chapter.id]: saved.html };
+      formattingRef.current = { ...formattingRef.current, [chapter.id]: savedFmt };
+      setDraftsById((prev) => ({ ...prev, [chapter.id]: saved.text }));
+      setDraftHtmlById((prev) => ({ ...prev, [chapter.id]: saved.html }));
+      setFormattingById((prev) => ({ ...prev, [chapter.id]: savedFmt }));
+    },
+    [activeProject, authUser?.uid, resolveChapterSavedDraft]
   );
 
   const handleRichDraftChange = (
     chapter: Chapter,
     next: { html: string; text: string }
   ) => {
-    setDraftsById((prev) => ({ ...prev, [chapter.id]: next.text }));
-    setDraftHtmlById((prev) => ({ ...prev, [chapter.id]: next.html }));
     draftsRef.current = { ...draftsRef.current, [chapter.id]: next.text };
     draftHtmlRef.current = { ...draftHtmlRef.current, [chapter.id]: next.html };
-    scheduleDraftSave(chapter.id);
+    setDraftsById((prev) => ({ ...prev, [chapter.id]: next.text }));
+    setDraftHtmlById((prev) => ({ ...prev, [chapter.id]: next.html }));
+    scheduleTempDraftSave(chapter.id);
   };
 
   const handleChapterFormattingChange = (
@@ -361,39 +477,19 @@ export const WritingTab: React.FC = () => {
     nextFormatting: ChapterFormatting
   ) => {
     const normalized = normalizeChapterFormatting(nextFormatting);
-    setFormattingById((prev) => ({ ...prev, [chapter.id]: normalized }));
     formattingRef.current = { ...formattingRef.current, [chapter.id]: normalized };
-    scheduleDraftSave(chapter.id);
+    setFormattingById((prev) => ({ ...prev, [chapter.id]: normalized }));
+    scheduleTempDraftSave(chapter.id);
   };
 
-  // Flush all dirty chapter drafts on unmount
-  useEffect(() => {
-    return () => {
-      Object.values(draftTimersRef.current).forEach((t) => clearTimeout(t));
-      draftTimersRef.current = {};
-      if (!activeProjectRef.current) return;
-      const projectId = activeProjectRef.current.id;
-      Object.keys(dirtyRef.current).forEach((chId) => {
-        if (dirtyRef.current[chId]) {
-          dirtyRef.current[chId] = false;
-          const content = draftsRef.current[chId] ?? '';
-          const contentHtml = sanitizeRichHtml(draftHtmlRef.current[chId] ?? '');
-          const formatting = normalizeChapterFormatting(formattingRef.current[chId]);
-          const shouldClearNotes = !!migratedNotesRef.current[chId];
-          updateChapterRef.current(projectId, chId, {
-            content,
-            contentHtml,
-            formatting,
-            wordCount: countWords(content),
-            ...(shouldClearNotes ? { notes: '' } : {}),
-          }).catch(() => {});
-        }
-      });
-    };
-  }, []);
-
+  // Cmd/Ctrl + S inside an expanded chapter saves that chapter to D1 cleanly
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && expandedChapterId) {
+        e.preventDefault();
+        void commitChapterToD1(expandedChapterId, { finishChapter: false });
+        return;
+      }
       if (e.key !== 'Escape' || chapterToDelete || historyChapterId) return;
       if (addingSceneChapterId) {
         setAddingSceneChapterId(null);
@@ -405,60 +501,84 @@ export const WritingTab: React.FC = () => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [addingSceneChapterId, editingChapterId, isAddingChapter, chapterToDelete, historyChapterId]);
+  }, [
+    addingSceneChapterId,
+    editingChapterId,
+    isAddingChapter,
+    chapterToDelete,
+    historyChapterId,
+    expandedChapterId,
+    commitChapterToD1,
+  ]);
 
   if (!activeProject) return null;
 
   const chapters = activeProject.chapters || [];
 
-  const getLiveChapterContent = (ch: Chapter) => {
+  const getDraftText = (ch: Chapter) => {
     if (draftsById[ch.id] !== undefined) return draftsById[ch.id];
-    return resolveChapterInitialHtml(ch).text;
+    return resolveChapterSavedDraft(ch).text;
   };
 
-  const getLiveChapterHtml = (ch: Chapter) => {
+  const getDraftHtml = (ch: Chapter) => {
     if (draftHtmlById[ch.id] !== undefined) return draftHtmlById[ch.id];
-    return resolveChapterInitialHtml(ch).html;
+    return resolveChapterSavedDraft(ch).html;
   };
 
-  const getLiveChapterFormatting = (ch: Chapter): ChapterFormatting => {
+  const getChapterFormatting = (ch: Chapter): ChapterFormatting => {
     if (formattingById[ch.id]) return formattingById[ch.id];
     return normalizeChapterFormatting(ch.formatting || DEFAULT_CHAPTER_FORMATTING);
   };
 
-  const getLiveChapterWordCount = (ch: Chapter) => {
-    const draftText = getLiveChapterContent(ch);
-    const hasDraftInState =
-      dirtyChapterIds[ch.id] || (draftText && draftText.trim().length > 0);
-    if (hasDraftInState) {
-      return countWords(draftText);
+  // Saved chapter word count strictly reflects persisted D1 state
+  const getSavedChapterWordCount = (ch: Chapter) => {
+    if (typeof ch.savedWordCount === 'number' && Number.isFinite(ch.savedWordCount)) {
+      return ch.savedWordCount;
+    }
+    const saved = resolveChapterSavedDraft(ch);
+    if (saved.text.trim().length > 0) {
+      return countWords(saved.text);
     }
     return ch.wordCount || 0;
   };
 
-  const totalChapterWords = chapters.reduce(
-    (sum, ch) => sum + getLiveChapterWordCount(ch),
+  // Live temporary draft word count strictly reflects active editor buffer
+  const getDraftWordCount = (ch: Chapter) => {
+    const text = getDraftText(ch);
+    if (dirtyChapterIds[ch.id] || text.trim().length > 0) {
+      return countWords(text);
+    }
+    return getSavedChapterWordCount(ch);
+  };
+
+  const totalSavedWords = chapters.reduce(
+    (sum, ch) => sum + getSavedChapterWordCount(ch),
     0
   );
+  const totalUnsavedDraftWordsDelta = chapters.reduce((sum, ch) => {
+    if (!dirtyChapterIds[ch.id]) return sum;
+    return sum + (getDraftWordCount(ch) - getSavedChapterWordCount(ch));
+  }, 0);
+  const hasAnyUnsavedDrafts = chapters.some((ch) => dirtyChapterIds[ch.id]);
   const totalChapterTarget = chapters.reduce(
     (sum, ch) => sum + (ch.targetWordCount || 0),
     0
   );
-  const totalGoalPct = calculateExactPercentage(
-    totalChapterWords,
+  const totalSavedGoalPct = calculateExactPercentage(
+    totalSavedWords,
     totalChapterTarget || activeProject.targetWordCount
   );
 
   const handleToggleExpandChapter = (chapterId: string) => {
-    if (expandedChapterId && expandedChapterId !== chapterId) {
-      flushChapterDraft(expandedChapterId);
+    if (expandedChapterId && expandedChapterId !== chapterId && dirtyRef.current[expandedChapterId]) {
+      flushTempStorageSync(expandedChapterId);
     }
     setExpandedChapterId((prev) => (prev === chapterId ? null : chapterId));
   };
 
   const handleOpenDraftEditor = (chapter: Chapter) => {
-    if (expandedChapterId && expandedChapterId !== chapter.id) {
-      flushChapterDraft(expandedChapterId);
+    if (expandedChapterId && expandedChapterId !== chapter.id && dirtyRef.current[expandedChapterId]) {
+      flushTempStorageSync(expandedChapterId);
     }
     setEditingChapterId(null);
     setExpandedChapterId(chapter.id);
@@ -486,6 +606,7 @@ export const WritingTab: React.FC = () => {
       status: newStatus,
       targetWordCount: Number(newTargetWords) || 3500,
       wordCount: 0,
+      savedWordCount: 0,
       completionPercentage: 0,
     });
 
@@ -493,11 +614,13 @@ export const WritingTab: React.FC = () => {
   };
 
   const handleStartEditChapter = (ch: Chapter) => {
-    flushChapterDraft(ch.id);
+    if (dirtyRef.current[ch.id]) {
+      flushTempStorageSync(ch.id);
+    }
     setEditingChapterId(ch.id);
     setEditTitle(ch.title);
     setEditSummary(ch.summary || '');
-    setEditWords(getLiveChapterWordCount(ch));
+    setEditWords(getSavedChapterWordCount(ch));
     setEditTargetWords(ch.targetWordCount || 0);
     setEditStatus(ch.status);
     setEditNotes(ch.notes || '');
@@ -508,17 +631,22 @@ export const WritingTab: React.FC = () => {
     if (!editingChapterId) return;
 
     const targetChapter = chapters.find((c) => c.id === editingChapterId);
-    const hasDraftProse =
-      targetChapter && getLiveChapterContent(targetChapter).trim().length > 0;
+    const hasSavedProse =
+      targetChapter && resolveChapterSavedDraft(targetChapter).text.trim().length > 0;
 
-    await updateChapter(activeProject.id, editingChapterId, {
-      title: editTitle.trim(),
-      summary: editSummary.trim(),
-      ...(hasDraftProse ? {} : { wordCount: Number(editWords) || 0 }),
-      targetWordCount: Number(editTargetWords) || 0,
-      status: editStatus,
-      notes: editNotes.trim(),
-    });
+    await updateChapter(
+      activeProject.id,
+      editingChapterId,
+      {
+        title: editTitle.trim(),
+        summary: editSummary.trim(),
+        ...(hasSavedProse ? {} : { wordCount: Number(editWords) || 0 }),
+        targetWordCount: Number(editTargetWords) || 0,
+        status: editStatus,
+        notes: editNotes.trim(),
+      },
+      { saveSource: 'meta' }
+    );
 
     setEditingChapterId(null);
   };
@@ -537,14 +665,19 @@ export const WritingTab: React.FC = () => {
     };
 
     const updatedScenes = [...(chapter.scenes || []), newScene];
-    const hasDraftProse = getLiveChapterContent(chapter).trim().length > 0;
+    const hasSavedProse = resolveChapterSavedDraft(chapter).text.trim().length > 0;
 
-    await updateChapter(activeProject.id, chapter.id, {
-      scenes: updatedScenes,
-      ...(hasDraftProse
-        ? {}
-        : { wordCount: (chapter.wordCount || 0) + newScene.wordCount }),
-    });
+    await updateChapter(
+      activeProject.id,
+      chapter.id,
+      {
+        scenes: updatedScenes,
+        ...(hasSavedProse
+          ? {}
+          : { wordCount: (chapter.wordCount || 0) + newScene.wordCount }),
+      },
+      { saveSource: 'meta' }
+    );
 
     setAddingSceneChapterId(null);
     setSceneTitle('');
@@ -552,21 +685,29 @@ export const WritingTab: React.FC = () => {
     setSceneWords(0);
   };
 
+  const handleAddWordToDictionary = (word: string) => {
+    const clean = word.trim().toLowerCase();
+    if (!clean) return;
+    const current = settings.proofreadingIgnoredWords || [];
+    if (current.some((w) => w.toLowerCase() === clean)) return;
+    void updateSettings({
+      proofreadingIgnoredWords: [...current, word.trim()],
+    });
+  };
+
   return (
     <div className="space-y-6 w-full">
-      {/* Chapter Tracker Header & Live Goal Summary */}
+      {/* Chapter Tracker Header & Saved Manuscript Summary */}
       <div className="p-5 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
               {t('writing.title')}
             </h3>
-            <p className="text-xs text-neutral-500 mt-0.5">
-              {t('writing.subtitle')}
-            </p>
+            <p className="text-xs text-neutral-500 mt-0.5">{t('writing.subtitle')}</p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               onClick={() => setIsAutoInputOpen(true)}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 rounded-lg transition-colors border border-amber-200 dark:border-amber-800/60"
@@ -588,18 +729,30 @@ export const WritingTab: React.FC = () => {
           <div className="pt-3 border-t border-neutral-100 dark:border-neutral-800/80 space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-medium text-neutral-600 dark:text-neutral-400">
-                {t('writing.combinedProgress')}
+                {t('writing.totalSavedWordsLabel')} ({t('writing.combinedProgress')})
               </span>
-              <div className="flex items-center gap-3 font-mono tabular-nums">
-                <span className="text-neutral-700 dark:text-neutral-300">
-                  {totalChapterWords.toLocaleString()} / {(totalChapterTarget || activeProject.targetWordCount).toLocaleString()} {t('dash.words')}
+              <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+                <span
+                  data-testid="total-saved-manuscript-words"
+                  className="text-neutral-800 dark:text-neutral-200 font-semibold"
+                >
+                  {totalSavedWords.toLocaleString()} /{' '}
+                  {(totalChapterTarget || activeProject.targetWordCount).toLocaleString()}{' '}
+                  {t('dash.words')}
                 </span>
                 <span className="font-semibold text-amber-700 dark:text-amber-400">
-                  {formatPercentage(totalGoalPct)}
+                  {formatPercentage(totalSavedGoalPct)}
                 </span>
+                {hasAnyUnsavedDrafts && (
+                  <span className="font-sans text-[11px] px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/60">
+                    {totalUnsavedDraftWordsDelta >= 0 ? '+' : ''}
+                    {totalUnsavedDraftWordsDelta.toLocaleString()}{' '}
+                    {language === 'id' ? 'draf belum disimpan' : 'unsaved draft w'}
+                  </span>
+                )}
               </div>
             </div>
-            <ProgressBar percentage={totalGoalPct} heightClass="h-2" />
+            <ProgressBar percentage={totalSavedGoalPct} heightClass="h-2" />
           </div>
         )}
       </div>
@@ -636,7 +789,7 @@ export const WritingTab: React.FC = () => {
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
                 placeholder={t('writing.chapterTitlePlaceholder')}
-                className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 focus:outline-hidden"
+                className="w-full px-3 py-1.5 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 focus:outline-hidden"
               />
             </div>
             <div>
@@ -647,7 +800,7 @@ export const WritingTab: React.FC = () => {
                 value={newTargetWords}
                 onValueChange={setNewTargetWords}
                 placeholder="3500"
-                className="w-full px-3 py-1.5 text-xs font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 focus:outline-hidden"
+                className="w-full px-3 py-1.5 text-base sm:text-xs font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 focus:outline-hidden"
               />
             </div>
           </div>
@@ -661,11 +814,11 @@ export const WritingTab: React.FC = () => {
               value={newSummary}
               onChange={(e) => setNewSummary(e.target.value)}
               placeholder={t('writing.chapterSummaryPlaceholder')}
-              className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 focus:outline-hidden resize-none"
+              className="w-full px-3 py-1.5 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100 focus:outline-hidden resize-none"
             />
           </div>
 
-          <div className="flex justify-between items-center pt-2">
+          <div className="flex flex-wrap justify-between items-center gap-3 pt-2">
             <div>
               <label className="text-xs font-medium text-neutral-700 dark:text-neutral-300 mr-2">
                 {t('proj.status')}
@@ -673,7 +826,7 @@ export const WritingTab: React.FC = () => {
               <select
                 value={newStatus}
                 onChange={(e) => setNewStatus(e.target.value as ChapterStatus)}
-                className="px-2 py-1 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-800 dark:text-neutral-200"
+                className="px-2 py-1 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-800 dark:text-neutral-200"
               >
                 <option value="Planned">{translateStatus(language, 'Planned')}</option>
                 <option value="Outlined">{translateStatus(language, 'Outlined')}</option>
@@ -708,23 +861,48 @@ export const WritingTab: React.FC = () => {
         {chapters.map((chapter) => {
           const isExpanded = expandedChapterId === chapter.id;
           const isEditing = editingChapterId === chapter.id;
-          const draftText = getLiveChapterContent(chapter);
-          const draftHtml = getLiveChapterHtml(chapter);
-          const chapterFormatting = getLiveChapterFormatting(chapter);
-          const liveWords = getLiveChapterWordCount(chapter);
-          const livePct = calculateExactPercentage(liveWords, chapter.targetWordCount);
+          const draftText = getDraftText(chapter);
+          const draftHtml = getDraftHtml(chapter);
+          const chapterFormatting = getChapterFormatting(chapter);
+          const draftWords = getDraftWordCount(chapter);
+          const savedWords = getSavedChapterWordCount(chapter);
+          const savedPct = calculateExactPercentage(savedWords, chapter.targetWordCount);
+          const draftPct = calculateExactPercentage(draftWords, chapter.targetWordCount);
           const charCount = draftText.length;
           const paragraphCount = countParagraphsFromHtml(draftHtml, draftText);
-          const isChapterDirty = !!dirtyChapterIds[chapter.id];
+          const isChapterDirty = Boolean(dirtyChapterIds[chapter.id]);
+          const isRecoveredDraft = Boolean(recoveredTempIds[chapter.id]);
           const isChapterSaving = savingChapterId === chapter.id;
-          const hasDraftProse = draftText.trim().length > 0;
+          const hasSavedProse = resolveChapterSavedDraft(chapter).text.trim().length > 0;
           const linkedPlotBeats = (activeProject.plotPoints || [])
             .filter((bp) => bp.linkedChapterId === chapter.id)
             .sort((a, b) => a.order - b.order);
 
+          const effectiveProofLang = resolveProofreadingLanguage(
+            draftText,
+            proofLangPref,
+            language === 'id' ? 'id' : 'en'
+          );
+
+          const isProofPanelOpen = proofPanelChapterId === chapter.id;
+          const allSuggestions: ProofreadSuggestion[] =
+            isExpanded && proofreadingEnabled
+              ? analyzeTextProofreading(draftText, {
+                  language: proofLangPref,
+                  uiLanguage: language === 'id' ? 'id' : 'en',
+                  ignoredWords: settings.proofreadingIgnoredWords || [],
+                  protectedProperNouns,
+                })
+              : [];
+
+          const visibleSuggestions = allSuggestions.filter(
+            (s) => !ignoredSuggestionKeys[`${chapter.id}:${s.id}:${s.original}`]
+          );
+
           return (
             <div
               key={chapter.id}
+              data-testid={`chapter-card-${chapter.id}`}
               className="rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden shadow-xs w-full"
             >
               {/* Chapter Header Row */}
@@ -738,7 +916,11 @@ export const WritingTab: React.FC = () => {
                     className="p-1 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 shrink-0 mt-0.5 sm:mt-0"
                     aria-label={isExpanded ? 'Collapse chapter' : 'Expand chapter'}
                   >
-                    {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                    {isExpanded ? (
+                      <ChevronDown className="w-4 h-4" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4" />
+                    )}
                   </button>
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -749,40 +931,49 @@ export const WritingTab: React.FC = () => {
                         {chapter.title}
                       </h4>
                       <StatusBadge status={chapter.status} size="sm" />
-                      {linkedPlotBeats.length > 0 && (
+                      {isChapterDirty && (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/60">
+                          {t('writing.unsavedDraftBadge')}
+                        </span>
+                      )}
+                      {linkedPlotBeats.length > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 border border-neutral-200/80 dark:border-neutral-700/60">
                           <GitBranch className="w-3 h-3" />
-                          <span>{linkedPlotBeats.length} {t('plot.totalBeats')}</span>
+                          <span>
+                            {linkedPlotBeats.length} {t('plot.totalBeats')}
+                          </span>
                         </span>
                       )}
                     </div>
                     {chapter.summary && (
-                      <p className="text-xs text-neutral-500 line-clamp-1">
-                        {chapter.summary}
-                      </p>
+                      <p className="text-xs text-neutral-500 line-clamp-1">{chapter.summary}</p>
                     )}
                   </div>
                 </div>
 
-                {/* Right side live metrics, exact percentage bar, and actions */}
+                {/* Right side saved metrics + actions */}
                 <div className="flex flex-wrap items-center justify-between lg:justify-end gap-4 pl-7 lg:pl-0 shrink-0">
-                  <div className="min-w-[170px] sm:min-w-[200px]">
+                  <div className="min-w-[175px] sm:min-w-[210px]">
                     <div className="flex items-center justify-between gap-3 text-xs font-mono tabular-nums">
-                      <span className="font-semibold text-neutral-800 dark:text-neutral-200">
-                        {liveWords.toLocaleString()} / {chapter.targetWordCount.toLocaleString()} {t('common.wordsShort')}
+                      <span
+                        data-testid={`chapter-saved-words-${chapter.id}`}
+                        className="font-semibold text-neutral-800 dark:text-neutral-200"
+                      >
+                        {savedWords.toLocaleString()} / {chapter.targetWordCount.toLocaleString()}{' '}
+                        {t('common.wordsShort')}
                       </span>
                       <span
                         className={`font-semibold ${
-                          livePct >= 100
+                          savedPct >= 100
                             ? 'text-emerald-600 dark:text-emerald-400'
                             : 'text-amber-700 dark:text-amber-400'
                         }`}
                       >
-                        {formatPercentage(livePct)}
+                        {formatPercentage(savedPct)}
                       </span>
                     </div>
                     <div className="mt-1">
-                      <ProgressBar percentage={livePct} heightClass="h-1.5" />
+                      <ProgressBar percentage={savedPct} heightClass="h-1.5" />
                     </div>
                   </div>
 
@@ -802,7 +993,9 @@ export const WritingTab: React.FC = () => {
                       title={t('writing.writeDraft')}
                     >
                       <PenTool className="w-3.5 h-3.5" />
-                      <span>{isExpanded && !isEditing ? t('writing.hideDraft') : t('writing.writeDraft')}</span>
+                      <span>
+                        {isExpanded && !isEditing ? t('writing.hideDraft') : t('writing.writeDraft')}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -833,7 +1026,7 @@ export const WritingTab: React.FC = () => {
                 </div>
               </div>
 
-              {/* Editing Chapter Form Inline */}
+              {/* Editing Chapter Metadata Form Inline */}
               {isEditing && (
                 <form
                   onSubmit={handleSaveEditChapter}
@@ -862,7 +1055,7 @@ export const WritingTab: React.FC = () => {
                         type="text"
                         value={editTitle}
                         onChange={(e) => setEditTitle(e.target.value)}
-                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                        className="w-full px-3 py-1.5 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
                       />
                     </div>
                     <div>
@@ -872,12 +1065,14 @@ export const WritingTab: React.FC = () => {
                       <select
                         value={editStatus}
                         onChange={(e) => setEditStatus(e.target.value as ChapterStatus)}
-                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                        className="w-full px-3 py-1.5 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
                       >
                         <option value="Planned">{translateStatus(language, 'Planned')}</option>
                         <option value="Outlined">{translateStatus(language, 'Outlined')}</option>
                         <option value="Drafting">{translateStatus(language, 'Drafting')}</option>
-                        <option value="Draft complete">{translateStatus(language, 'Draft complete')}</option>
+                        <option value="Draft complete">
+                          {translateStatus(language, 'Draft complete')}
+                        </option>
                         <option value="Revising">{translateStatus(language, 'Revising')}</option>
                         <option value="Final">{translateStatus(language, 'Final')}</option>
                       </select>
@@ -887,18 +1082,18 @@ export const WritingTab: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="text-xs font-medium text-neutral-600 dark:text-neutral-400 block mb-1">
-                        {t('writing.currentWordCount')} {hasDraftProse && t('writing.autoCountedHint')}
+                        {t('writing.savedChapterWordsLabel')} {hasSavedProse && t('writing.autoCountedHint')}
                       </label>
-                      {hasDraftProse ? (
+                      {hasSavedProse ? (
                         <div className="w-full px-3 py-1.5 text-xs font-mono bg-neutral-100 dark:bg-neutral-800/80 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-300">
-                          {liveWords.toLocaleString()} {t('writing.syncedLiveDraft')}
+                          {savedWords.toLocaleString()} {t('common.words')}
                         </div>
                       ) : (
                         <NumericInput
                           value={editWords}
                           onValueChange={setEditWords}
                           placeholder="1200"
-                          className="w-full px-3 py-1.5 text-xs font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                          className="w-full px-3 py-1.5 text-base sm:text-xs font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
                         />
                       )}
                     </div>
@@ -910,7 +1105,7 @@ export const WritingTab: React.FC = () => {
                         value={editTargetWords}
                         onValueChange={setEditTargetWords}
                         placeholder="3500"
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
+                        className="w-full px-3 py-1.5 text-base sm:text-xs font-mono bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md"
                       />
                     </div>
                   </div>
@@ -923,7 +1118,7 @@ export const WritingTab: React.FC = () => {
                       rows={2}
                       value={editSummary}
                       onChange={(e) => setEditSummary(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md resize-none"
+                      className="w-full px-3 py-1.5 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md resize-none"
                     />
                   </div>
 
@@ -936,7 +1131,7 @@ export const WritingTab: React.FC = () => {
                       value={editNotes}
                       onChange={(e) => setEditNotes(e.target.value)}
                       placeholder={t('writing.revisionMemoPlaceholder')}
-                      className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md resize-none"
+                      className="w-full px-3 py-1.5 text-base sm:text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-md resize-none"
                     />
                   </div>
 
@@ -958,26 +1153,70 @@ export const WritingTab: React.FC = () => {
                 </form>
               )}
 
-              {/* Expanded Chapter Workspace: Ultra-Wide Chapter Draft Row + Scenes & Notes */}
+              {/* Expanded Chapter Workspace */}
               {isExpanded && !isEditing && (
                 <div className="p-4 sm:p-6 border-t border-neutral-100 dark:border-neutral-800/80 bg-neutral-50/40 dark:bg-neutral-800/20 space-y-6 w-full">
+                  {/* Recovered Temporary Session Draft Banner */}
+                  {isRecoveredDraft && (
+                    <div
+                      data-testid={`draft-recovery-banner-${chapter.id}`}
+                      className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-amber-950 dark:text-amber-100">
+                            {t('writing.recoverTitle')} ({draftWords.toLocaleString()} {t('common.words')})
+                          </div>
+                          <p className="text-amber-800 dark:text-amber-300">
+                            {t('writing.recoverDesc')}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRecoveredTempIds((prev) => ({ ...prev, [chapter.id]: false }))
+                          }
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-900 text-white dark:bg-amber-200 dark:text-amber-950 hover:opacity-90"
+                        >
+                          {t('writing.recoverKeep')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDiscardUnsavedDraft(chapter)}
+                          className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 border border-amber-300/80 dark:border-amber-800 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                        >
+                          {t('writing.recoverDiscard')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {/* ULTRA-WIDE CHAPTER DRAFT WRITING ROW */}
                   <div className="w-full rounded-xl border border-neutral-200/90 dark:border-neutral-700/80 bg-white dark:bg-neutral-950/80 shadow-xs overflow-hidden">
-                    {/* Draft Toolbar */}
+                    {/* Chapter Draft Header & Action Bar */}
                     <div className="px-4 sm:px-6 py-3 bg-neutral-50/90 dark:bg-neutral-900/90 border-b border-neutral-200/80 dark:border-neutral-800 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
                           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
                             <PenTool className="w-3.5 h-3.5 text-amber-600" />
-                            <span>{t('writing.chapterDraft')} {chapter.chapterNumber} · {t('writing.draftLabel')}</span>
+                            <span>
+                              {t('writing.chapterDraft')} {chapter.chapterNumber} ·{' '}
+                              {t('writing.draftLabel')}
+                            </span>
                           </span>
 
                           <select
                             value={chapter.status}
                             onChange={(e) =>
-                              updateChapter(activeProject.id, chapter.id, {
-                                status: e.target.value as ChapterStatus,
-                              })
+                              void updateChapter(
+                                activeProject.id,
+                                chapter.id,
+                                { status: e.target.value as ChapterStatus },
+                                { saveSource: 'meta' }
+                              )
                             }
                             aria-label="Chapter status"
                             className="px-2 py-1 text-[11px] font-medium bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-200 focus:outline-hidden"
@@ -985,7 +1224,9 @@ export const WritingTab: React.FC = () => {
                             <option value="Planned">{translateStatus(language, 'Planned')}</option>
                             <option value="Outlined">{translateStatus(language, 'Outlined')}</option>
                             <option value="Drafting">{translateStatus(language, 'Drafting')}</option>
-                            <option value="Draft complete">{translateStatus(language, 'Draft complete')}</option>
+                            <option value="Draft complete">
+                              {translateStatus(language, 'Draft complete')}
+                            </option>
                             <option value="Revising">{translateStatus(language, 'Revising')}</option>
                             <option value="Final">{translateStatus(language, 'Final')}</option>
                           </select>
@@ -996,8 +1237,8 @@ export const WritingTab: React.FC = () => {
                               <span>{t('status.saving')}</span>
                             </span>
                           ) : isChapterDirty ? (
-                            <span className="text-[11px] font-medium text-neutral-400">
-                              {t('writing.autoSaving')}
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                              <span>{t('writing.unsavedDraftBadge')}</span>
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -1007,36 +1248,112 @@ export const WritingTab: React.FC = () => {
                           )}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
-                          <span className="px-2.5 py-1 rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-200 font-semibold">
-                            {liveWords.toLocaleString()} / {chapter.targetWordCount.toLocaleString()} {t('dash.words')}
+                        {/* Clear Word-Count Separation + Editor & Chapter Actions */}
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+                          <span
+                            data-testid={`editor-draft-words-${chapter.id}`}
+                            className="px-2.5 py-1 rounded-md bg-neutral-100 dark:bg-neutral-800 text-neutral-800 dark:text-neutral-200 font-semibold"
+                          >
+                            {t('writing.draftWordLabel')}: {draftWords.toLocaleString()} {t('common.wordsShort')}
                           </span>
                           <span
-                            className={`px-2 py-1 rounded-md font-semibold ${
-                              livePct >= 100
-                                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                            data-testid={`editor-saved-words-${chapter.id}`}
+                            className="px-2.5 py-1 rounded-md bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-semibold border border-emerald-200/70 dark:border-emerald-900/50"
+                          >
+                            {t('writing.savedChapterWordsLabel')}: {savedWords.toLocaleString()} /{' '}
+                            {chapter.targetWordCount.toLocaleString()} ({formatPercentage(savedPct)})
+                          </span>
+                          <span className="hidden xl:inline text-[11px] text-neutral-400">
+                            {charCount.toLocaleString()} {t('writing.chars')} · {paragraphCount}{' '}
+                            {paragraphCount === 1 ? t('writing.para') : t('writing.paras')}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Second Row: Writing Assistance + Chapter Save / Finish Controls */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void updateSettings({ autoCapitalizeEnabled: !autoCapEnabled })
+                            }
+                            aria-pressed={autoCapEnabled}
+                            title={t('editor.autoCapDesc')}
+                            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                              autoCapEnabled
+                                ? 'bg-neutral-900 text-white border-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 dark:border-neutral-100'
+                                : 'bg-white dark:bg-neutral-800 text-neutral-600 dark:text-neutral-300 border-neutral-200 dark:border-neutral-700'
                             }`}
                           >
-                            {formatPercentage(livePct)} {t('writing.achieved')}
-                          </span>
-                          <span className="hidden md:inline text-[11px] text-neutral-400">
-                            {charCount.toLocaleString()} {t('writing.chars')} · {paragraphCount} {paragraphCount === 1 ? t('writing.para') : t('writing.paras')}
-                          </span>
+                            <Type className="w-3 h-3" />
+                            <span>{t('editor.autoCap')}</span>
+                          </button>
+
+                          <select
+                            value={proofLangPref}
+                            onChange={(e) =>
+                              void updateSettings({
+                                proofreadingLanguage: e.target.value as ProofreadLanguagePref,
+                              })
+                            }
+                            aria-label={t('settings.proofLangLabel')}
+                            className="h-6.5 px-2 text-[11px] font-medium bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-md text-neutral-700 dark:text-neutral-200"
+                          >
+                            <option value="auto">
+                              {t('editor.proofreading')}: {t('editor.proofLangAuto')} (
+                              {effectiveProofLang.toUpperCase()})
+                            </option>
+                            <option value="id">
+                              {t('editor.proofreading')}: {t('editor.proofLangId')}
+                            </option>
+                            <option value="en">
+                              {t('editor.proofreading')}: {t('editor.proofLangEn')}
+                            </option>
+                          </select>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setProofPanelChapterId((curr) =>
+                                curr === chapter.id ? null : chapter.id
+                              )
+                            }
+                            disabled={!proofreadingEnabled}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors disabled:opacity-45 ${
+                              isProofPanelOpen
+                                ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                                : 'bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-700'
+                            }`}
+                          >
+                            <SpellCheck className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                            <span>{t('editor.checkWriting')}</span>
+                            {proofreadingEnabled && (
+                              <span className="font-mono px-1 rounded bg-neutral-100 dark:bg-neutral-700 text-[10px]">
+                                {visibleSuggestions.length}
+                              </span>
+                            )}
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => setHistoryChapterId(chapter.id)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-medium text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-300 dark:hover:bg-amber-950/40 dark:hover:text-amber-300 dark:hover:border-amber-800 rounded-md transition-colors"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-300 dark:hover:bg-amber-950/40 dark:hover:text-amber-300 dark:hover:border-amber-800 rounded-md transition-colors"
                             title={t('history.title')}
                           >
                             <History className="w-3 h-3" />
                             <span className="hidden sm:inline">{t('history.button')}</span>
                           </button>
+
                           <button
                             type="button"
                             onClick={() => setIsTallDraftEditor((v) => !v)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-medium text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-700 rounded-md transition-colors"
-                            title={isTallDraftEditor ? t('writing.standardHeight') : t('writing.expandHeight')}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-700 rounded-md transition-colors"
+                            title={
+                              isTallDraftEditor
+                                ? t('writing.standardHeight')
+                                : t('writing.expandHeight')
+                            }
                           >
                             {isTallDraftEditor ? (
                               <>
@@ -1050,31 +1367,201 @@ export const WritingTab: React.FC = () => {
                               </>
                             )}
                           </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {isChapterDirty && (
+                            <button
+                              type="button"
+                              onClick={() => handleDiscardUnsavedDraft(chapter)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/40 rounded-md transition-colors"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{t('writing.discardDraft')}</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
-                            onClick={() => flushChapterDraft(chapter.id)}
-                            disabled={!isChapterDirty}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-sans font-medium text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-md hover:bg-neutral-800 disabled:opacity-40 transition-colors"
+                            data-testid={`save-chapter-btn-${chapter.id}`}
+                            onClick={() =>
+                              void commitChapterToD1(chapter.id, { finishChapter: false })
+                            }
+                            disabled={isChapterSaving}
+                            className="inline-flex items-center gap-1 px-3 py-1 text-[11px] font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-md hover:bg-neutral-800 disabled:opacity-45 transition-colors"
                           >
                             <Save className="w-3 h-3" />
-                            <span>{t('writing.save')}</span>
+                            <span>{t('writing.saveChapterAction')}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid={`finish-chapter-btn-${chapter.id}`}
+                            onClick={() =>
+                              void commitChapterToD1(chapter.id, { finishChapter: true })
+                            }
+                            disabled={isChapterSaving}
+                            className="inline-flex items-center gap-1 px-3 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-500 dark:text-neutral-950 rounded-md disabled:opacity-45 transition-colors"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>{t('writing.finishChapter')}</span>
                           </button>
                         </div>
                       </div>
 
-                      {/* Full-width Exact Goal Progress Bar */}
-                      <ProgressBar percentage={livePct} heightClass="h-2" />
+                      {/* Full-width Chapter Progress Bar (Draft % shown subtly if unsaved, Saved % anchored) */}
+                      <ProgressBar
+                        percentage={isChapterDirty ? draftPct : savedPct}
+                        heightClass="h-1.5"
+                      />
+                      {isChapterDirty && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300/90">
+                          {t('writing.unsavedDiffHint')}
+                        </p>
+                      )}
                     </div>
 
-                    {/* Ultra-Wide Rich Writing Editor (Word-inspired formatting + auto 6px Enter indent) */}
+                    {/* Non-Destructive Bilingual Proofreading Drawer */}
+                    {isProofPanelOpen && proofreadingEnabled && (
+                      <div
+                        data-testid={`proofread-panel-${chapter.id}`}
+                        className="px-4 sm:px-6 py-3 bg-amber-50/50 dark:bg-amber-950/20 border-b border-amber-200/70 dark:border-amber-900/50 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                            <SpellCheck className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                            <span>
+                              {t('proof.title')} ({effectiveProofLang.toUpperCase()} ·{' '}
+                              {visibleSuggestions.length})
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setProofPanelChapterId(null)}
+                            className="p-1 text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100 rounded"
+                            aria-label={t('common.close')}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {visibleSuggestions.length === 0 ? (
+                          <p className="text-xs text-emerald-700 dark:text-emerald-400 py-1">
+                            {t('proof.empty')}
+                          </p>
+                        ) : (
+                          <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                            {visibleSuggestions.slice(0, 25).map((s) => {
+                              const singleWordToken =
+                                /^[A-Za-zÀ-ÖØ-öø-ÿ'-]{2,}$/.test(s.original.trim())
+                                  ? s.original.trim()
+                                  : null;
+                              return (
+                                <div
+                                  key={s.id}
+                                  className="p-2.5 rounded-lg bg-white dark:bg-neutral-900 border border-neutral-200/80 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                                >
+                                  <div className="space-y-0.5 min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="px-1.5 py-0.5 text-[10px] font-mono uppercase rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/50">
+                                        {s.category}
+                                      </span>
+                                      <span className="font-mono text-rose-700 dark:text-rose-400 line-through">
+                                        {s.original}
+                                      </span>
+                                      {s.canApply && (
+                                        <>
+                                          <span className="text-neutral-400">→</span>
+                                          <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                                            {s.suggestion}
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                    <p className="text-[11px] text-neutral-600 dark:text-neutral-400">
+                                      {language === 'id' ? s.reasonId : s.reasonEn}
+                                    </p>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                    {s.canApply ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const applied = richEditorRefs.current[
+                                            chapter.id
+                                          ]?.applySuggestionReplacement({
+                                            start: s.start,
+                                            end: s.end,
+                                            expectedOriginal: s.original,
+                                            replacement: s.suggestion,
+                                          });
+                                          if (!applied) {
+                                            setIgnoredSuggestionKeys((prev) => ({
+                                              ...prev,
+                                              [`${chapter.id}:${s.id}:${s.original}`]: true,
+                                            }));
+                                          }
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 rounded hover:opacity-90"
+                                      >
+                                        <Check className="w-3 h-3" />
+                                        <span>{t('proof.accept')}</span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-[10px] text-neutral-400 px-1.5">
+                                        {t('proof.reviewOnly')}
+                                      </span>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setIgnoredSuggestionKeys((prev) => ({
+                                          ...prev,
+                                          [`${chapter.id}:${s.id}:${s.original}`]: true,
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded"
+                                    >
+                                      <EyeOff className="w-3 h-3" />
+                                      <span>{t('proof.ignore')}</span>
+                                    </button>
+
+                                    {singleWordToken && s.category !== 'punctuation' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAddWordToDictionary(singleWordToken)}
+                                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60 hover:bg-amber-100 rounded"
+                                      >
+                                        <BookPlus className="w-3 h-3" />
+                                        <span>{t('proof.addDict')}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Ultra-Wide Rich Writing Editor */}
                     <RichDraftEditor
+                      ref={(instance) => {
+                        richEditorRefs.current[chapter.id] = instance;
+                      }}
                       chapterId={chapter.id}
                       initialHtml={draftHtml}
                       formatting={chapterFormatting}
+                      autoCapitalizeEnabled={autoCapEnabled}
+                      proofreadingEnabled={proofreadingEnabled}
+                      effectiveProofLang={effectiveProofLang}
                       placeholder={
                         language === 'id'
-                          ? `Mulai menulis Bab ${chapter.chapterNumber}: ${chapter.title}...\n\n${t('writing.draftPlaceholderSuffix')}`
-                          : `Begin writing Chapter ${chapter.chapterNumber}: ${chapter.title}...\n\n${t('writing.draftPlaceholderSuffix')}`
+                          ? `Mulai menulis Bab ${chapter.chapterNumber}: ${chapter.title}...\n\nTulisan Anda disimpan sementara di browser saat mengetik. Tekan Simpan Bab atau Selesaikan Bab untuk menyimpannya permanen ke Cloudflare D1.`
+                          : `Begin writing Chapter ${chapter.chapterNumber}: ${chapter.title}...\n\nActive edits are buffered locally as a temporary draft. Click Save Chapter or Finish Chapter when ready to save to Cloudflare D1.`
                       }
                       ariaLabel={`${t('export.chapter')} ${chapter.chapterNumber}`}
                       isTall={isTallDraftEditor}
@@ -1082,7 +1569,7 @@ export const WritingTab: React.FC = () => {
                       onFormattingChange={(nextFmt) =>
                         handleChapterFormattingChange(chapter, nextFmt)
                       }
-                      onBlur={() => flushChapterDraft(chapter.id)}
+                      onBlur={() => flushTempStorageSync(chapter.id)}
                       t={t}
                     />
                   </div>
@@ -1136,14 +1623,14 @@ export const WritingTab: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Saved drafts stay strictly inside the writing editor above — no separated Author Notes highlight box */}
-
                   {/* Scenes List */}
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <span className="text-xs font-semibold text-neutral-500 uppercase tracking-wider flex items-center gap-1.5">
                         <Layers className="w-3.5 h-3.5" />
-                        <span>{t('writing.scenes')} ({chapter.scenes?.length || 0})</span>
+                        <span>
+                          {t('writing.scenes')} ({chapter.scenes?.length || 0})
+                        </span>
                       </span>
                       <button
                         type="button"
@@ -1175,7 +1662,9 @@ export const WritingTab: React.FC = () => {
                             )}
                           </div>
                           <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums text-neutral-500">
-                            <span>{scene.wordCount.toLocaleString()} {t('common.wordsShort')}</span>
+                            <span>
+                              {scene.wordCount.toLocaleString()} {t('common.wordsShort')}
+                            </span>
                             <span className="text-[11px] px-2 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800">
                               {translateStatus(language, scene.status)}
                             </span>
@@ -1212,13 +1701,13 @@ export const WritingTab: React.FC = () => {
                           placeholder={t('writing.sceneTitlePlaceholder')}
                           value={sceneTitle}
                           onChange={(e) => setSceneTitle(e.target.value)}
-                          className="sm:col-span-2 px-2.5 py-1 text-xs border border-neutral-200 dark:border-neutral-700 rounded bg-neutral-50 dark:bg-neutral-800"
+                          className="sm:col-span-2 px-2.5 py-1 text-base sm:text-xs border border-neutral-200 dark:border-neutral-700 rounded bg-neutral-50 dark:bg-neutral-800"
                         />
                         <NumericInput
                           placeholder={t('writing.sceneWordsPlaceholder')}
                           value={sceneWords}
                           onValueChange={setSceneWords}
-                          className="px-2.5 py-1 text-xs font-mono border border-neutral-200 dark:border-neutral-700 rounded bg-neutral-50 dark:bg-neutral-800"
+                          className="px-2.5 py-1 text-base sm:text-xs font-mono border border-neutral-200 dark:border-neutral-700 rounded bg-neutral-50 dark:bg-neutral-800"
                         />
                       </div>
                       <textarea
@@ -1226,7 +1715,7 @@ export const WritingTab: React.FC = () => {
                         placeholder={t('writing.sceneSummaryPlaceholder')}
                         value={sceneSummary}
                         onChange={(e) => setSceneSummary(e.target.value)}
-                        className="w-full px-2.5 py-1 text-xs border border-neutral-200 dark:border-neutral-700 rounded bg-neutral-50 dark:bg-neutral-800 resize-none"
+                        className="w-full px-2.5 py-1 text-base sm:text-xs border border-neutral-200 dark:border-neutral-700 rounded bg-neutral-50 dark:bg-neutral-800 resize-none"
                       />
                       <div className="flex justify-end gap-2 pt-1">
                         <button
@@ -1251,7 +1740,9 @@ export const WritingTab: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        flushChapterDraft(chapter.id);
+                        if (dirtyRef.current[chapter.id]) {
+                          flushTempStorageSync(chapter.id);
+                        }
                         setExpandedChapterId(null);
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 rounded-md transition-colors"
@@ -1286,47 +1777,50 @@ export const WritingTab: React.FC = () => {
       </div>
 
       {/* Chapter Version History Modal */}
-      {historyChapterId && (() => {
-        const targetHistoryChapter = chapters.find((c) => c.id === historyChapterId);
-        if (!targetHistoryChapter) return null;
-        return (
-          <ChapterVersionHistoryModal
-            projectId={activeProject.id}
-            chapter={targetHistoryChapter}
-            liveContent={getLiveChapterContent(targetHistoryChapter)}
-            liveHtml={getLiveChapterHtml(targetHistoryChapter)}
-            liveFormatting={getLiveChapterFormatting(targetHistoryChapter)}
-            onRestored={(restored) => {
-              const chId = targetHistoryChapter.id;
-              const pendingTimer = draftTimersRef.current[chId];
-              if (pendingTimer) {
-                clearTimeout(pendingTimer);
-                delete draftTimersRef.current[chId];
-              }
-              dirtyRef.current = { ...dirtyRef.current, [chId]: false };
-              setDirtyChapterIds((prev) => ({ ...prev, [chId]: false }));
+      {historyChapterId &&
+        (() => {
+          const targetHistoryChapter = chapters.find((c) => c.id === historyChapterId);
+          if (!targetHistoryChapter) return null;
+          return (
+            <ChapterVersionHistoryModal
+              projectId={activeProject.id}
+              chapter={targetHistoryChapter}
+              liveContent={getDraftText(targetHistoryChapter)}
+              liveHtml={getDraftHtml(targetHistoryChapter)}
+              liveFormatting={getChapterFormatting(targetHistoryChapter)}
+              onRestored={(restored) => {
+                const chId = targetHistoryChapter.id;
+                const pendingTimer = tempSaveTimersRef.current[chId];
+                if (pendingTimer) {
+                  clearTimeout(pendingTimer);
+                  delete tempSaveTimersRef.current[chId];
+                }
+                clearTempChapterDraft(authUser?.uid, activeProject.id, chId);
 
-              draftsRef.current = { ...draftsRef.current, [chId]: restored.content };
-              draftHtmlRef.current = { ...draftHtmlRef.current, [chId]: restored.contentHtml };
-              formattingRef.current = { ...formattingRef.current, [chId]: restored.formatting };
-              setDraftsById((prev) => ({ ...prev, [chId]: restored.content }));
-              setDraftHtmlById((prev) => ({ ...prev, [chId]: restored.contentHtml }));
-              setFormattingById((prev) => ({ ...prev, [chId]: restored.formatting }));
+                dirtyRef.current = { ...dirtyRef.current, [chId]: false };
+                setDirtyChapterIds((prev) => ({ ...prev, [chId]: false }));
+                setRecoveredTempIds((prev) => ({ ...prev, [chId]: false }));
 
-              sessionSnapshotTrackerRef.current[`${activeProject.id}:${chId}`] = {
-                capturedBaseline: true,
-                lastAutoAt: Date.now(),
-                lastAutoWords: countWords(restored.content),
-                lastAutoContent: restored.content,
-              };
+                draftsRef.current = { ...draftsRef.current, [chId]: restored.content };
+                draftHtmlRef.current = {
+                  ...draftHtmlRef.current,
+                  [chId]: restored.contentHtml,
+                };
+                formattingRef.current = {
+                  ...formattingRef.current,
+                  [chId]: restored.formatting,
+                };
+                setDraftsById((prev) => ({ ...prev, [chId]: restored.content }));
+                setDraftHtmlById((prev) => ({ ...prev, [chId]: restored.contentHtml }));
+                setFormattingById((prev) => ({ ...prev, [chId]: restored.formatting }));
 
-              setEditingChapterId(null);
-              setExpandedChapterId(chId);
-            }}
-            onClose={() => setHistoryChapterId(null)}
-          />
-        );
-      })()}
+                setEditingChapterId(null);
+                setExpandedChapterId(chId);
+              }}
+              onClose={() => setHistoryChapterId(null)}
+            />
+          );
+        })()}
 
       {/* Delete Chapter Confirm Modal */}
       <ConfirmModal
@@ -1341,6 +1835,7 @@ export const WritingTab: React.FC = () => {
         isDestructive={true}
         onConfirm={() => {
           if (chapterToDelete) {
+            clearTempChapterDraft(authUser?.uid, activeProject.id, chapterToDelete.id);
             deleteChapter(activeProject.id, chapterToDelete.id);
             setChapterToDelete(null);
           }

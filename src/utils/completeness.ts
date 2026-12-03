@@ -178,17 +178,26 @@ export function calculateOverallCompleteness(components: ProjectComponent[]): nu
 export function recalculateProjectProgress(project: Project): Project {
   const normalizedChapters = (project.chapters || []).map((ch) => {
     const hasDraftText = typeof ch.content === 'string' && ch.content.trim().length > 0;
-    const effectiveChapterWords = hasDraftText ? countWords(ch.content) : Math.max(0, Number(ch.wordCount) || 0);
+    const effectiveChapterWords = hasDraftText
+      ? countWords(ch.content)
+      : Math.max(0, Number(ch.wordCount) || 0);
     const exactPct = calculateExactPercentage(effectiveChapterWords, ch.targetWordCount || 0);
     return {
       ...ch,
       wordCount: effectiveChapterWords,
+      savedWordCount: effectiveChapterWords,
       completionPercentage: exactPct,
     };
   });
 
   const chapterWordSum = normalizedChapters.reduce((acc, ch) => acc + (ch.wordCount || 0), 0);
-  const effectiveWordCount = Math.max(project.currentWordCount || 0, chapterWordSum);
+  const allNonEmptyChaptersHaveProse =
+    normalizedChapters.some((ch) => (ch.content || '').trim().length > 0) &&
+    normalizedChapters.every((ch) => (ch.wordCount || 0) === 0 || (ch.content || '').trim().length > 0);
+  const effectiveWordCount =
+    allNonEmptyChaptersHaveProse && Number(project.currentWordCount || 0) === chapterWordSum
+      ? chapterWordSum
+      : Math.max(Number(project.currentWordCount) || 0, chapterWordSum);
   const currentChapterCount = normalizedChapters.length;
 
   const updatedComponents = (project.components || []).map(comp => {

@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { NumericInput } from '../common/NumericInput';
 import { ConfirmModal } from '../common/ConfirmModal';
+import { BackupRestoreModal } from '../export/BackupRestoreModal';
+import { downloadTextFile } from '../../utils/download';
 import {
   Settings,
   User,
@@ -24,6 +26,8 @@ import {
   Monitor,
   History,
   FileJson,
+  SpellCheck,
+  X,
 } from 'lucide-react';
 
 export const GlobalSettingsView: React.FC = () => {
@@ -39,7 +43,6 @@ export const GlobalSettingsView: React.FC = () => {
     setLanguage,
     t,
     exportWorkspaceData,
-    importWorkspaceData,
     resetWorkspaceData,
     showToast,
     databaseInfo,
@@ -59,6 +62,10 @@ export const GlobalSettingsView: React.FC = () => {
   const [isResetting, setIsResetting] = useState(false);
   const [isRevokeOthersOpen, setIsRevokeOthersOpen] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [restoreModalPayload, setRestoreModalPayload] = useState<{
+    rawJson: string;
+    fileName: string;
+  } | null>(null);
 
   useEffect(() => {
     setAuthorName(settings.authorName);
@@ -95,13 +102,11 @@ export const GlobalSettingsView: React.FC = () => {
 
   const handleDownloadBackup = async () => {
     const jsonStr = exportWorkspaceData();
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `easywrite-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      jsonStr,
+      `easywrite-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      'application/json;charset=utf-8'
+    );
     showToast(t('settings.backupExported'), 'success');
   };
 
@@ -110,14 +115,12 @@ export const GlobalSettingsView: React.FC = () => {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = async (evt) => {
-      const content = evt.target?.result as string;
-      const success = await importWorkspaceData(content);
-      if (success) {
-        showToast(t('settings.backupRestored'), 'success');
-      } else {
-        showToast(t('settings.backupInvalid'), 'warning');
-      }
+    reader.onload = (evt) => {
+      const content = typeof evt.target?.result === 'string' ? evt.target.result : '';
+      setRestoreModalPayload({ rawJson: content, fileName: file.name });
+    };
+    reader.onerror = () => {
+      showToast(t('settings.backupInvalid'), 'warning');
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -301,7 +304,7 @@ export const GlobalSettingsView: React.FC = () => {
             <select
               value={idleMinutes}
               onChange={(e) => handleIdleTimeoutChange(Number(e.target.value))}
-              className="px-3 py-1.5 text-xs font-medium bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+              className="px-3 py-1.5 text-base sm:text-xs font-medium bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
             >
               <option value={15}>{t('security.idle15')}</option>
               <option value={30}>{t('security.idle30')}</option>
@@ -442,7 +445,12 @@ export const GlobalSettingsView: React.FC = () => {
             <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 border border-neutral-200 dark:border-neutral-700 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-700 cursor-pointer transition-colors whitespace-nowrap">
               <Upload className="w-3.5 h-3.5" />
               <span>{t('settings.restoreJson')}</span>
-              <input type="file" accept=".json" onChange={handleImportFile} className="hidden" />
+              <input
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImportFile}
+                className="hidden"
+              />
             </label>
           </div>
         </div>
@@ -482,7 +490,7 @@ export const GlobalSettingsView: React.FC = () => {
               value={authorName}
               onChange={(e) => setAuthorName(e.target.value)}
               placeholder={language === 'id' ? 'cth. Aria Thorne' : 'e.g. Aria Thorne'}
-              className="w-full px-3 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+              className="w-full px-3 py-1.5 text-base sm:text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
             />
           </div>
           <div>
@@ -494,7 +502,7 @@ export const GlobalSettingsView: React.FC = () => {
               value={penName}
               onChange={(e) => setPenName(e.target.value)}
               placeholder={language === 'id' ? 'cth. A. R. Thorne' : 'e.g. A. R. Thorne'}
-              className="w-full px-3 py-1.5 text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+              className="w-full px-3 py-1.5 text-base sm:text-xs bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
             />
           </div>
         </div>
@@ -507,7 +515,7 @@ export const GlobalSettingsView: React.FC = () => {
             value={dailyGoal}
             onValueChange={setDailyGoal}
             placeholder={language === 'id' ? 'cth. 1000' : 'e.g. 1000'}
-            className="w-48 px-3 py-1.5 text-xs font-mono bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+            className="w-48 px-3 py-1.5 text-base sm:text-xs font-mono bg-neutral-50 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
           />
         </div>
 
@@ -651,6 +659,114 @@ export const GlobalSettingsView: React.FC = () => {
         </div>
       </section>
 
+      {/* Writing Assistance & Bilingual Proofreading */}
+      <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
+        <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
+          <SpellCheck className="w-4 h-4 text-amber-600" />
+          <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {t('settings.assistTitle')}
+          </h3>
+        </div>
+        <p className="text-xs text-neutral-500 leading-relaxed">{t('settings.assistDesc')}</p>
+
+        <div className="space-y-3">
+          <label className="flex items-start justify-between gap-4 p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/20 cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                {t('settings.autoCapToggle')}
+              </div>
+              <p className="text-[11px] text-neutral-500 leading-relaxed">
+                {t('settings.autoCapToggleDesc')}
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoCapitalizeEnabled ?? true}
+              onChange={(e) =>
+                void updateSettings({ autoCapitalizeEnabled: e.target.checked })
+              }
+              className="mt-0.5 rounded text-amber-600 shrink-0"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-4 p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/20 cursor-pointer">
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+                {t('settings.proofreadToggle')}
+              </div>
+              <p className="text-[11px] text-neutral-500 leading-relaxed">
+                {t('settings.proofreadToggleDesc')}
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.proofreadingEnabled ?? true}
+              onChange={(e) =>
+                void updateSettings({ proofreadingEnabled: e.target.checked })
+              }
+              className="mt-0.5 rounded text-amber-600 shrink-0"
+            />
+          </label>
+
+          <div className="p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+              {t('settings.proofLangLabel')}
+            </span>
+            <select
+              value={settings.proofreadingLanguage || 'auto'}
+              onChange={(e) =>
+                void updateSettings({
+                  proofreadingLanguage: e.target.value as 'auto' | 'en' | 'id',
+                })
+              }
+              className="px-3 py-1.5 text-base sm:text-xs font-medium bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg text-neutral-900 dark:text-neutral-100"
+            >
+              <option value="auto">
+                {language === 'id'
+                  ? 'Otomatis (Ikuti bahasa bab / antarmuka)'
+                  : 'Auto (Detect chapter / UI language)'}
+              </option>
+              <option value="id">Bahasa Indonesia (EYD / KBBI)</option>
+              <option value="en">English (US/UK Fiction)</option>
+            </select>
+          </div>
+
+          <div className="p-3.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/50 dark:bg-neutral-800/20 space-y-2.5">
+            <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+              {t('settings.dictionaryLabel')}
+            </div>
+            {!(settings.proofreadingIgnoredWords && settings.proofreadingIgnoredWords.length > 0) ? (
+              <p className="text-[11px] text-neutral-500">{t('settings.dictionaryEmpty')}</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {settings.proofreadingIgnoredWords.map((word) => (
+                  <span
+                    key={word}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-md bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-300"
+                  >
+                    <span>{word}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void updateSettings({
+                          proofreadingIgnoredWords: (
+                            settings.proofreadingIgnoredWords || []
+                          ).filter((w) => w !== word),
+                        })
+                      }
+                      className="text-neutral-400 hover:text-rose-600 dark:hover:text-rose-400"
+                      aria-label={`${t('common.remove')} ${word}`}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* Keyboard Shortcuts Reference */}
       <section className="p-6 rounded-xl border border-neutral-200/90 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xs space-y-4">
         <div className="flex items-center gap-2 border-b border-neutral-100 dark:border-neutral-800 pb-3">
@@ -699,6 +815,13 @@ export const GlobalSettingsView: React.FC = () => {
         isDestructive
         onConfirm={handleConfirmRevokeOthers}
         onCancel={() => setIsRevokeOthersOpen(false)}
+      />
+
+      <BackupRestoreModal
+        isOpen={Boolean(restoreModalPayload)}
+        rawJson={restoreModalPayload?.rawJson || ''}
+        fileName={restoreModalPayload?.fileName}
+        onClose={() => setRestoreModalPayload(null)}
       />
     </div>
   );

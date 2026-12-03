@@ -1,10 +1,14 @@
 import React, { useState, useRef, useEffect, useId } from 'react';
 import { Upload, X, Crop, RefreshCw, AlertCircle, RotateCcw } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { isImageKitUrl } from '../../utils/imagekit';
 import { ImageCropModal } from './ImageCropModal';
 
 function dataUrlToFile(dataUrl: string, fileName: string): File {
   const parts = dataUrl.split(',');
+  if (parts.length < 2 || !parts[1]) {
+    throw new Error('Invalid cropped image payload.');
+  }
   const mime = parts[0].match(/:(.*?);/)?.[1] || 'image/jpeg';
   const binaryStr = atob(parts[1]);
   const len = binaryStr.length;
@@ -66,15 +70,24 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [altText, setAltText] = useState<string>(defaultAltText);
   const [isDragOver, setIsDragOver] = useState(false);
+  const previewImgRef = useRef<HTMLImageElement | null>(null);
 
-  // Sync external changes to preview
+  // Sync external changes to preview without resetting already-loaded status
   useEffect(() => {
-    setPreviewUrl(currentImageUrl || null);
+    const nextUrl = currentImageUrl || null;
+    setPreviewUrl(nextUrl);
     setPreviewRetryNonce(0);
-    setPreviewStatus(currentImageUrl ? 'loading' : 'idle');
-    if (!currentImageUrl) {
+    if (!nextUrl) {
+      setPreviewStatus('idle');
       setFilename('');
       setFileSizeBytes(0);
+      return;
+    }
+    const imgEl = previewImgRef.current;
+    if (imgEl && imgEl.src === nextUrl && imgEl.complete && imgEl.naturalWidth > 0) {
+      setPreviewStatus('loaded');
+    } else {
+      setPreviewStatus('loading');
     }
   }, [currentImageUrl]);
 
@@ -96,9 +109,11 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
       return;
     }
 
-    // Supported formats check: JPG, PNG, WEBP
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-    if (!allowedTypes.includes(file.type.toLowerCase())) {
+    // Supported formats check: JPG, PNG, WEBP (with extension fallback if browser omits MIME type)
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/x-png', 'image/webp'];
+    const lowerMime = (file.type || '').toLowerCase();
+    const hasAllowedExt = /\.(jpe?g|png|webp)$/i.test(file.name || '');
+    if (!allowedTypes.includes(lowerMime) && !(lowerMime === '' && hasAllowedExt)) {
       const msg = t('upload.unsupported');
       setErrorMessage(msg);
       showToast(msg, 'warning');
@@ -112,6 +127,12 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
     const reader = new FileReader();
     reader.onload = async (e) => {
       const dataUrl = e.target?.result as string;
+      if (!dataUrl || typeof dataUrl !== 'string') {
+        const msg = t('upload.failed');
+        setErrorMessage(msg);
+        showToast(msg, 'warning');
+        return;
+      }
 
       if (enableCropping) {
         // Open crop modal
@@ -123,6 +144,11 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
         setPreviewStatus('loading');
         await handleExecuteUpload(file, dataUrl);
       }
+    };
+    reader.onerror = () => {
+      const msg = t('upload.failed');
+      setErrorMessage(msg);
+      showToast(msg, 'warning');
     };
     reader.readAsDataURL(file);
   };
@@ -208,6 +234,7 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
 
   const handleCropApplied = async (croppedBase64: string) => {
     setIsCropOpen(false);
+    setRawImageForCrop(null);
     setPreviewRetryNonce(0);
     setPreviewStatus('loading');
     setPreviewUrl(croppedBase64);
@@ -229,7 +256,7 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/jpeg,image/png,image/webp"
+        accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
         onChange={handleFileSelect}
         className="hidden"
         id={inputId}
@@ -245,9 +272,11 @@ export const ImageUpload: React.FC<ImageUploadProps> = ({
               }`}
             >
               <img
+                ref={previewImgRef}
                 key={`${previewUrl}-${previewRetryNonce}`}
                 src={renderedPreviewSrc}
                 alt={altText || defaultAltText || 'Preview'}
+                crossOrigin={isImageKitUrl(renderedPreviewSrc) ? 'anonymous' : undefined}
                 referrerPolicy="strict-origin-when-cross-origin"
                 onLoad={() => {
                   setPreviewStatus('loaded');

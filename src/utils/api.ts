@@ -9,6 +9,7 @@ import {
   DatabaseProviderInfo,
   AppUser,
 } from '../types';
+import type { WorkspaceBackupImageAsset } from './backup';
 import { initialProjects, initialActivities, defaultUserSettings } from './seedData';
 
 const LOCAL_STORAGE_KEY_PROJECTS = 'easywrite_projects_v1';
@@ -351,6 +352,7 @@ export interface D1WorkspaceResponse {
   projects: Project[];
   activities: Activity[];
   snapshots: ChapterSnapshot[];
+  imageAssets?: WorkspaceBackupImageAsset[];
   settings: UserSettings;
   database: DatabaseProviderInfo;
 }
@@ -468,13 +470,34 @@ export async function updateSettingsD1Api(
   return json.data;
 }
 
+export interface ImportWorkspaceApiResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  errorId?: string;
+  importedProjects?: number;
+  skippedProjects?: number;
+  importedSnapshots?: number;
+  importedActivities?: number;
+  importedImageAssets?: number;
+}
+
 export async function importWorkspaceD1Api(payload: {
+  schema?: string;
+  app?: string;
+  version?: number | string;
+  exportedAt?: string;
   projects: Project[];
   activities?: Activity[];
   snapshots?: ChapterSnapshot[];
+  imageAssets?: WorkspaceBackupImageAsset[];
   settings?: Partial<UserSettings>;
+  mode?: 'merge' | 'replace';
+  conflictStrategy?: 'keep_both' | 'skip_existing' | 'overwrite';
+  confirmOverwrite?: boolean;
+  includeSettings?: boolean;
   source: 'json_file';
-}): Promise<boolean> {
+}): Promise<ImportWorkspaceApiResult> {
   const res = await authFetch(
     '/api/workspace/import',
     {
@@ -483,7 +506,37 @@ export async function importWorkspaceD1Api(payload: {
     },
     { 'Content-Type': 'application/json' }
   );
-  return res.ok;
+  const json = await parseJsonSafe<{
+    success?: boolean;
+    code?: string;
+    error?: string;
+    errorId?: string;
+    data?: {
+      importedProjects?: number;
+      skippedProjects?: number;
+      importedSnapshots?: number;
+      importedActivities?: number;
+      importedImageAssets?: number;
+    };
+  }>(res);
+
+  if (!res.ok || !json?.success) {
+    return {
+      ok: false,
+      code: json?.code,
+      error: json?.error || 'Failed to restore workspace backup.',
+      errorId: json?.errorId,
+    };
+  }
+
+  return {
+    ok: true,
+    importedProjects: json.data?.importedProjects ?? 0,
+    skippedProjects: json.data?.skippedProjects ?? 0,
+    importedSnapshots: json.data?.importedSnapshots ?? 0,
+    importedActivities: json.data?.importedActivities ?? 0,
+    importedImageAssets: json.data?.importedImageAssets ?? 0,
+  };
 }
 
 export async function parseAutoInputApi(

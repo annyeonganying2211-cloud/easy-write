@@ -7,6 +7,12 @@ import type { Project, Activity, UserSettings, ChapterSnapshot } from '../src/ty
 import { recalculateProjectProgress } from '../src/utils/completeness.js';
 import { parseAutomaticInput } from '../src/utils/nlpParser.js';
 import {
+  buildWorkspaceBackupPayload,
+  mapImageMetadataToBackupAsset,
+  parseAndValidateWorkspaceBackup,
+  type WorkspaceBackupImageAsset,
+} from '../src/utils/backup.js';
+import {
   ensureD1Schema,
   executeD1,
   getDatabaseProviderInfo,
@@ -291,6 +297,21 @@ function getImageKitFolder(entityType: unknown): string {
 
 function normalizeUserSettings(raw: unknown, fallbackName?: string): UserSettings {
   const parsed = raw && typeof raw === 'object' ? (raw as Partial<UserSettings>) : {};
+  const proofLang =
+    parsed.proofreadingLanguage === 'id' || parsed.proofreadingLanguage === 'en'
+      ? parsed.proofreadingLanguage
+      : 'auto';
+  const ignoredWords = Array.isArray(parsed.proofreadingIgnoredWords)
+    ? Array.from(
+        new Set(
+          parsed.proofreadingIgnoredWords
+            .filter((w): w is string => typeof w === 'string')
+            .map((w) => w.trim().toLowerCase().slice(0, 64))
+            .filter(Boolean)
+        )
+      ).slice(0, 500)
+    : [];
+
   return {
     ...defaultUserSettings,
     ...parsed,
@@ -308,6 +329,16 @@ function normalizeUserSettings(raw: unknown, fallbackName?: string): UserSetting
     workingDates: Array.isArray(parsed.workingDates)
       ? parsed.workingDates
       : defaultUserSettings.workingDates,
+    autoCapitalizeEnabled:
+      typeof parsed.autoCapitalizeEnabled === 'boolean'
+        ? parsed.autoCapitalizeEnabled
+        : defaultUserSettings.autoCapitalizeEnabled,
+    proofreadingEnabled:
+      typeof parsed.proofreadingEnabled === 'boolean'
+        ? parsed.proofreadingEnabled
+        : defaultUserSettings.proofreadingEnabled,
+    proofreadingLanguage: proofLang,
+    proofreadingIgnoredWords: ignoredWords,
   };
 }
 
@@ -455,7 +486,7 @@ function renderOAuthCallbackHtml(params: {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>EasyWrite Sign-In</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #fafafa; color: #171717; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #fafafa; color: #171717; display: flex; align-items: center; justify-content: center; min-height: 100vh; min-height: 100dvh; margin: 0; padding: 24px; }
     .card { max-width: 380px; width: 100%; background: #fff; border: 1px solid #e5e5e5; border-radius: 12px; padding: 24px; text-align: center; box-shadow: 0 4px 20px rgba(0,0,0,0.05); }
     h1 { font-size: 16px; margin: 0 0 8px; }
     p { font-size: 13px; color: #525252; margin: 0; line-height: 1.5; }
@@ -883,7 +914,7 @@ app.get(
       const user = req.authUser!;
       const settings = await ensureUserRow(req);
 
-      const [projectRows, activityRows, snapshotRows] = await Promise.all([
+      const [projectRows, activityRows, snapshotRows, imageRows] = await Promise.all([
         queryD1<{ data_json: string }>(
           `SELECT data_json FROM projects WHERE owner_uid = ? ORDER BY updated_at DESC`,
           [user.uid]
@@ -894,6 +925,21 @@ app.get(
         ),
         queryD1<{ data_json: string }>(
           `SELECT data_json FROM chapter_snapshots WHERE owner_uid = ? ORDER BY saved_at DESC LIMIT 500`,
+          [user.uid]
+        ),
+        queryD1<{
+          id: string;
+          storage_provider: string;
+          url: string;
+          filename: string;
+          mime_type: string;
+          size_bytes: number;
+          entity_type: string;
+          entity_id: string;
+          created_at: string;
+        }>(
+          `SELECT id, storage_provider, url, filename, mime_type, size_bytes, entity_type, entity_id, created_at
+           FROM image_assets WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 500`,
           [user.uid]
         ),
       ]);
@@ -907,6 +953,9 @@ app.get(
       const snapshots = snapshotRows
         .map((r) => safeJsonParse<ChapterSnapshot | null>(r.data_json, null))
         .filter((s): s is ChapterSnapshot => Boolean(s && s.id));
+      const imageAssets = imageRows
+        .map((r) => mapImageMetadataToBackupAsset(r))
+        .filter((item): item is WorkspaceBackupImageAsset => Boolean(item));
 
       return res.json({
         success: true,
@@ -914,6 +963,7 @@ app.get(
           projects,
           activities,
           snapshots,
+          imageAssets,
           settings,
           database: getDatabaseProviderInfo(),
         },
@@ -923,6 +973,90 @@ app.get(
       return res.status(500).json({
         success: false,
         error: 'Failed to load workspace from database.',
+      });
+    }
+  }
+);
+
+app.get(
+  '/api/workspace/export',
+  apiRateLimiter,
+  requireAuthenticatedUser,
+  async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const settings = await ensureUserRow(req);
+
+      const [projectRows, activityRows, snapshotRows, imageRows] = await Promise.all([
+        queryD1<{ data_json: string }>(
+          `SELECT data_json FROM projects WHERE owner_uid = ? ORDER BY updated_at DESC`,
+          [user.uid]
+        ),
+        queryD1<{ data_json: string }>(
+          `SELECT data_json FROM activities WHERE owner_uid = ? ORDER BY timestamp DESC LIMIT ?`,
+          [user.uid, MAX_ACTIVITIES_PER_USER]
+        ),
+        queryD1<{ data_json: string }>(
+          `SELECT data_json FROM chapter_snapshots WHERE owner_uid = ? ORDER BY saved_at DESC LIMIT 500`,
+          [user.uid]
+        ),
+        queryD1<{
+          id: string;
+          storage_provider: string;
+          url: string;
+          filename: string;
+          mime_type: string;
+          size_bytes: number;
+          entity_type: string;
+          entity_id: string;
+          created_at: string;
+        }>(
+          `SELECT id, storage_provider, url, filename, mime_type, size_bytes, entity_type, entity_id, created_at
+           FROM image_assets WHERE owner_uid = ? ORDER BY created_at DESC LIMIT 500`,
+          [user.uid]
+        ),
+      ]);
+
+      const projects = projectRows
+        .map((r) => safeJsonParse<Project | null>(r.data_json, null))
+        .filter((p): p is Project => Boolean(p && p.id));
+      const activities = activityRows
+        .map((r) => safeJsonParse<Activity | null>(r.data_json, null))
+        .filter((a): a is Activity => Boolean(a && a.id));
+      const snapshots = snapshotRows
+        .map((r) => safeJsonParse<ChapterSnapshot | null>(r.data_json, null))
+        .filter((s): s is ChapterSnapshot => Boolean(s && s.id));
+      const imageAssets = imageRows
+        .map((r) => mapImageMetadataToBackupAsset(r))
+        .filter((item): item is WorkspaceBackupImageAsset => Boolean(item));
+
+      const backup = buildWorkspaceBackupPayload({
+        projects,
+        activities,
+        snapshots,
+        settings,
+        imageAssets,
+      });
+
+      await recordSecurityAuditEvent({
+        ownerUid: user.uid,
+        eventType: 'backup_json_exported',
+        riskLevel: 'low',
+        deviceLabel: parseDeviceLabel(req.headers['user-agent']),
+        ipMasked: maskIpAddress(extractClientIp(req)),
+        details: {
+          projectCount: projects.length,
+          snapshotCount: snapshots.length,
+          imageAssetCount: imageAssets.length,
+        },
+      });
+
+      return res.json({ success: true, data: backup });
+    } catch (err: any) {
+      console.error('Export workspace backup D1 error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to export workspace backup.',
       });
     }
   }
@@ -1337,79 +1471,176 @@ app.post(
     try {
       const user = req.authUser!;
       const body = req.body || {};
-      const rawProjects = Array.isArray(body.projects)
-        ? (body.projects as Project[])
-        : Array.isArray(body.data?.projects)
-        ? (body.data.projects as Project[])
-        : null;
-      if (!rawProjects) {
-        return res.status(400).json({ success: false, error: 'Invalid easywrite backup format.' });
+      const parsed = parseAndValidateWorkspaceBackup(body.backup ?? body);
+      if (!parsed.ok) {
+        return res.status(400).json({
+          success: false,
+          code: parsed.code,
+          error: parsed.error,
+          errorId: parsed.errorId,
+        });
       }
 
-      const rawSnapshots = Array.isArray(body.snapshots)
-        ? (body.snapshots as ChapterSnapshot[])
-        : Array.isArray(body.data?.snapshots)
-        ? (body.data.snapshots as ChapterSnapshot[])
-        : [];
-      const rawActivities = Array.isArray(body.activities)
-        ? (body.activities as Activity[])
-        : Array.isArray(body.data?.activities)
-        ? (body.data.activities as Activity[])
-        : [];
-      const rawSettings = body.settings || body.data?.settings || null;
+      const mode: 'merge' | 'replace' = body.mode === 'replace' ? 'replace' : 'merge';
+      const conflictStrategy: 'keep_both' | 'skip_existing' | 'overwrite' =
+        body.conflictStrategy === 'overwrite'
+          ? 'overwrite'
+          : body.conflictStrategy === 'skip_existing'
+          ? 'skip_existing'
+          : 'keep_both';
+      const confirmOverwrite = body.confirmOverwrite === true;
+      const includeSettings = body.includeSettings !== false;
 
       await ensureUserRow(req);
 
+      const [existingUserProjects, existingUserSnapshots, existingUserActivities] =
+        await Promise.all([
+          queryD1<{ id: string }>(`SELECT id FROM projects WHERE owner_uid = ?`, [user.uid]),
+          queryD1<{ id: string }>(`SELECT id FROM chapter_snapshots WHERE owner_uid = ?`, [
+            user.uid,
+          ]),
+          queryD1<{ id: string }>(`SELECT id FROM activities WHERE owner_uid = ?`, [user.uid]),
+        ]);
+
+      const existingProjectIdSet = new Set(existingUserProjects.map((r) => r.id));
+      const overlappingProjectIds = parsed.data.projects
+        .map((p) => p.id)
+        .filter((id) => existingProjectIdSet.has(id));
+
+      const hasExistingWorkspaceData =
+        existingUserProjects.length > 0 ||
+        existingUserSnapshots.length > 0 ||
+        existingUserActivities.length > 0;
+
+      if (mode === 'replace' && hasExistingWorkspaceData && !confirmOverwrite) {
+        return res.status(409).json({
+          success: false,
+          code: 'confirmation_required',
+          error:
+            'Replacing your existing workspace requires explicit confirmation (confirmOverwrite: true).',
+          existingProjectCount: existingUserProjects.length,
+          overlappingProjectIds,
+        });
+      }
+
+      if (
+        mode === 'merge' &&
+        conflictStrategy === 'overwrite' &&
+        overlappingProjectIds.length > 0 &&
+        !confirmOverwrite
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: 'confirmation_required',
+          error:
+            'Overwriting matching projects requires explicit confirmation (confirmOverwrite: true).',
+          existingProjectCount: existingUserProjects.length,
+          overlappingProjectIds,
+        });
+      }
+
+      if (mode === 'replace' && confirmOverwrite) {
+        await executeD1(`DELETE FROM chapter_snapshots WHERE owner_uid = ?`, [user.uid]);
+        await executeD1(`DELETE FROM activities WHERE owner_uid = ?`, [user.uid]);
+        await executeD1(`DELETE FROM projects WHERE owner_uid = ?`, [user.uid]);
+        existingProjectIdSet.clear();
+      }
+
       const savedProjects: Project[] = [];
+      let skippedProjects = 0;
       const projectIdMap = new Map<string, string>();
-      for (const proj of rawProjects.slice(0, 200)) {
-        // If ID collides with another user, assign a new safe ID for the importing user
+      const chapterIdMap = new Map<string, string>();
+
+      for (const proj of parsed.data.projects.slice(0, 200)) {
         const candidateId =
           typeof proj.id === 'string' && isValidEntityId(proj.id)
             ? proj.id
             : `proj-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
-        const existing = await queryOneD1<{ owner_uid: string }>(
+
+        const existsForCurrentUser = existingProjectIdSet.has(candidateId);
+        if (mode === 'merge' && existsForCurrentUser && conflictStrategy === 'skip_existing') {
+          skippedProjects += 1;
+          continue;
+        }
+
+        const existingOwner = await queryOneD1<{ owner_uid: string }>(
           `SELECT owner_uid FROM projects WHERE id = ?`,
           [candidateId]
         );
-        const finalId =
-          existing && existing.owner_uid !== user.uid
-            ? `proj-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
-            : candidateId;
+
+        let finalId = candidateId;
+        let remappingDuplicate = false;
+
+        if (existingOwner && existingOwner.owner_uid !== user.uid) {
+          finalId = `proj-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+          remappingDuplicate = true;
+        } else if (
+          mode === 'merge' &&
+          existsForCurrentUser &&
+          conflictStrategy === 'keep_both'
+        ) {
+          finalId = `proj-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+          remappingDuplicate = true;
+        }
 
         if (typeof proj.id === 'string') {
           projectIdMap.set(proj.id, finalId);
         }
 
+        const mappedChapters = (proj.chapters || []).map((ch) => {
+          const nextChapterId = remappingDuplicate
+            ? `ch-${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`
+            : ch.id;
+          if (ch.id) {
+            chapterIdMap.set(`${proj.id}:${ch.id}`, nextChapterId);
+          }
+          return {
+            ...ch,
+            id: nextChapterId,
+            projectId: finalId,
+          };
+        });
+
         const saved = await upsertProjectForOwner(user.uid, {
           ...proj,
           id: finalId,
-          chapters: (proj.chapters || []).map((ch) => ({ ...ch, projectId: finalId })),
+          chapters: mappedChapters,
         });
         savedProjects.push(saved);
       }
 
-      for (const snap of rawSnapshots.slice(0, 400)) {
+      let importedSnapshots = 0;
+      for (const snap of parsed.data.snapshots.slice(0, 500)) {
         if (!snap?.id || !snap.projectId || !snap.chapterId || !isValidEntityId(snap.id)) continue;
-        const mappedProjectId = projectIdMap.get(snap.projectId) || snap.projectId;
+        const mappedProjectId = projectIdMap.get(snap.projectId);
+        if (!mappedProjectId) continue;
+
+        const mappedChapterId =
+          chapterIdMap.get(`${snap.projectId}:${snap.chapterId}`) || snap.chapterId;
+
         const existingSnap = await queryOneD1<{ owner_uid: string }>(
           `SELECT owner_uid FROM chapter_snapshots WHERE id = ?`,
           [snap.id]
         );
+
+        const isDuplicateRemap = mappedProjectId !== snap.projectId || mappedChapterId !== snap.chapterId;
         const finalSnapId =
-          existingSnap && existingSnap.owner_uid !== user.uid
+          (existingSnap && existingSnap.owner_uid !== user.uid) || isDuplicateRemap
             ? `snap-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
             : snap.id;
+
         const nowIso = new Date().toISOString();
         const normalizedSnap: ChapterSnapshot = {
           ...snap,
           id: finalSnapId,
           projectId: mappedProjectId,
+          chapterId: mappedChapterId,
           savedAt: snap.savedAt || nowIso,
           createdAt: snap.createdAt || nowIso,
         };
 
-        if (existingSnap && existingSnap.owner_uid === user.uid) {
+        if (existingSnap && existingSnap.owner_uid === user.uid && !isDuplicateRemap) {
+          if (conflictStrategy === 'skip_existing' && mode === 'merge') continue;
           await executeD1(
             `UPDATE chapter_snapshots
              SET project_id = ?, chapter_id = ?, chapter_number = ?, title = ?, source = ?, label = ?, word_count = ?, data_json = ?, saved_at = ?, created_at = ?
@@ -1450,19 +1681,24 @@ app.post(
             ]
           );
         }
+        importedSnapshots += 1;
       }
 
-      for (const act of rawActivities.slice(0, MAX_ACTIVITIES_PER_USER)) {
+      let importedActivities = 0;
+      for (const act of parsed.data.activities.slice(0, MAX_ACTIVITIES_PER_USER)) {
         if (!act?.id || !isValidEntityId(act.id)) continue;
         const mappedProjectId = act.projectId
-          ? projectIdMap.get(act.projectId) || act.projectId
+          ? projectIdMap.get(act.projectId) || ''
           : '';
+        if (act.projectId && !mappedProjectId) continue;
+
         const existingAct = await queryOneD1<{ owner_uid: string }>(
           `SELECT owner_uid FROM activities WHERE id = ?`,
           [act.id]
         );
+        const isDuplicateRemap = Boolean(act.projectId && mappedProjectId !== act.projectId);
         const finalActId =
-          existingAct && existingAct.owner_uid !== user.uid
+          (existingAct && existingAct.owner_uid !== user.uid) || isDuplicateRemap
             ? `act-${user.uid.slice(0, 6)}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`
             : act.id;
         const normalizedAct: Activity = {
@@ -1472,7 +1708,8 @@ app.post(
           timestamp: act.timestamp || new Date().toISOString(),
         };
 
-        if (existingAct && existingAct.owner_uid === user.uid) {
+        if (existingAct && existingAct.owner_uid === user.uid && !isDuplicateRemap) {
+          if (conflictStrategy === 'skip_existing' && mode === 'merge') continue;
           await executeD1(
             `UPDATE activities SET project_id = ?, timestamp = ?, data_json = ? WHERE id = ? AND owner_uid = ?`,
             [
@@ -1496,12 +1733,67 @@ app.post(
             ]
           );
         }
+        importedActivities += 1;
       }
 
-      if (rawSettings && typeof rawSettings === 'object') {
+      let importedImageAssets = 0;
+      for (const asset of parsed.data.imageAssets.slice(0, 500)) {
+        if (!asset.id || !isValidEntityId(asset.id) || !isSafePublicHttpsUrl(asset.url)) {
+          continue;
+        }
+        const existingAsset = await queryOneD1<{ owner_uid: string }>(
+          `SELECT owner_uid FROM image_assets WHERE id = ?`,
+          [asset.id]
+        );
+        if (existingAsset && existingAsset.owner_uid !== user.uid) {
+          continue;
+        }
+        const mappedEntityId = asset.entityId
+          ? projectIdMap.get(asset.entityId) || asset.entityId
+          : '';
+        if (existingAsset && existingAsset.owner_uid === user.uid) {
+          await executeD1(
+            `UPDATE image_assets
+             SET storage_provider = ?, url = ?, filename = ?, mime_type = ?, size_bytes = ?, entity_type = ?, entity_id = ?
+             WHERE id = ? AND owner_uid = ?`,
+            [
+              asset.storageProvider || 'imagekit',
+              asset.url,
+              asset.filename || '',
+              asset.mimeType || '',
+              Math.max(0, Number(asset.sizeBytes) || 0),
+              asset.entityType || '',
+              mappedEntityId,
+              asset.id,
+              user.uid,
+            ]
+          );
+        } else {
+          await executeD1(
+            `INSERT INTO image_assets
+              (id, owner_uid, storage_provider, url, filename, mime_type, size_bytes, entity_type, entity_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              asset.id,
+              user.uid,
+              asset.storageProvider || 'imagekit',
+              asset.url,
+              asset.filename || '',
+              asset.mimeType || '',
+              Math.max(0, Number(asset.sizeBytes) || 0),
+              asset.entityType || '',
+              mappedEntityId,
+              asset.uploadedAt || new Date().toISOString(),
+            ]
+          );
+        }
+        importedImageAssets += 1;
+      }
+
+      if (includeSettings && parsed.data.settings && (mode === 'replace' || confirmOverwrite)) {
         const currentSettings = await ensureUserRow(req);
         const mergedSettings = normalizeUserSettings(
-          { ...currentSettings, ...rawSettings },
+          { ...currentSettings, ...parsed.data.settings },
           user.displayName
         );
         await executeD1(`UPDATE users SET settings_json = ?, updated_at = ? WHERE uid = ?`, [
@@ -1517,12 +1809,26 @@ app.post(
         riskLevel: 'low',
         deviceLabel: parseDeviceLabel(req.headers['user-agent']),
         ipMasked: maskIpAddress(extractClientIp(req)),
-        details: { projectCount: savedProjects.length },
+        details: {
+          mode,
+          conflictStrategy,
+          projectCount: savedProjects.length,
+          skippedProjects,
+          snapshotCount: importedSnapshots,
+          imageAssetCount: importedImageAssets,
+        },
       });
 
       return res.json({
         success: true,
-        data: { importedProjects: savedProjects.length },
+        data: {
+          importedProjects: savedProjects.length,
+          skippedProjects,
+          importedSnapshots,
+          importedActivities,
+          importedImageAssets,
+          summary: parsed.summary,
+        },
       });
     } catch (err: any) {
       console.error('Import workspace D1 error:', err);

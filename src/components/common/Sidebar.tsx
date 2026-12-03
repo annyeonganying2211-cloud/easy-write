@@ -73,7 +73,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isMobileOpen, setIsMobileOpen 
 
       {/* Sidebar Container */}
       <aside
-        className={`fixed md:sticky top-0 h-screen z-40 flex flex-col justify-between border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 transition-all duration-300 ease-in-out ${
+        className={`fixed md:sticky top-0 h-screen h-[100dvh] z-40 flex flex-col justify-between border-r border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 transition-all duration-300 ease-in-out ${
           isCollapsed ? 'w-18' : 'w-64'
         } ${isMobileOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}
       >

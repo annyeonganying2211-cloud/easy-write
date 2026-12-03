@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { ZoomIn, ZoomOut, RotateCcw, Check, X, Move } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 
@@ -11,6 +11,54 @@ interface ImageCropModalProps {
   outputHeight?: number;
   onApplyCrop: (croppedBase64: string) => void;
   onCancel: () => void;
+}
+
+function canvasToCroppedDataUrl(canvas: HTMLCanvasElement): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fallbackToDataUrl = () => {
+      try {
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        if (!dataUrl || !dataUrl.startsWith('data:image/') || dataUrl === 'data:,') {
+          reject(new Error('Generated cropped image data URL is empty.'));
+          return;
+        }
+        resolve(dataUrl);
+      } catch (err) {
+        reject(err);
+      }
+    };
+
+    if (typeof canvas.toBlob !== 'function') {
+      fallbackToDataUrl();
+      return;
+    }
+
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob || blob.size === 0) {
+            fallbackToDataUrl();
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            if (!result || !result.startsWith('data:image/')) {
+              fallbackToDataUrl();
+              return;
+            }
+            resolve(result);
+          };
+          reader.onerror = () => fallbackToDataUrl();
+          reader.readAsDataURL(blob);
+        },
+        'image/jpeg',
+        0.92
+      );
+    } catch {
+      fallbackToDataUrl();
+    }
+  });
 }
 
 export const ImageCropModal: React.FC<ImageCropModalProps> = ({
@@ -27,23 +75,83 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
-  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [loadedImage, setLoadedImage] = useState<{
+    src: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [corsBlobSrc, setCorsBlobSrc] = useState<{
+    originalSrc: string;
+    blobUrl: string;
+  } | null>(null);
   const [cropError, setCropError] = useState<string | null>(null);
+  const [isApplying, setIsApplying] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const corsAttemptedSrcRef = useRef<string | null>(null);
 
   // Choose preview frame dimensions that preserve exact aspectRatio and fit comfortably in modal
   const previewBoxHeight = aspectRatio < 1 ? 350 : 260;
   const previewBoxWidth = Math.round(previewBoxHeight * aspectRatio);
 
-  useEffect(() => {
-    if (isOpen) {
-      setZoom(1);
-      setOffset({ x: 0, y: 0 });
-      setNaturalSize(null);
+  const effectiveSrc =
+    corsBlobSrc && corsBlobSrc.originalSrc === imageSrc ? corsBlobSrc.blobUrl : imageSrc;
+
+  // Scope loaded dimensions directly to the active effectiveSrc so async/sync onLoad
+  // can never be wiped out by a post-commit effect resetting naturalSize to null.
+  const naturalSize =
+    loadedImage &&
+    loadedImage.src === effectiveSrc &&
+    loadedImage.width > 0 &&
+    loadedImage.height > 0
+      ? { width: loadedImage.width, height: loadedImage.height }
+      : null;
+
+  const syncDimensionsFromImg = useCallback(
+    (img: HTMLImageElement | null, expectedSrc: string) => {
+      if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+        return false;
+      }
       setCropError(null);
-    }
-  }, [isOpen, imageSrc]);
+      setLoadedImage((prev) => {
+        if (
+          prev &&
+          prev.src === expectedSrc &&
+          prev.width === img.naturalWidth &&
+          prev.height === img.naturalHeight
+        ) {
+          return prev;
+        }
+        return {
+          src: expectedSrc,
+          width: img.naturalWidth,
+          height: img.naturalHeight,
+        };
+      });
+      return true;
+    },
+    []
+  );
+
+  // Clean up temporary ObjectURL created for remote CORS re-cropping
+  useEffect(() => {
+    const activeBlobUrl = corsBlobSrc?.blobUrl;
+    return () => {
+      if (activeBlobUrl) {
+        URL.revokeObjectURL(activeBlobUrl);
+      }
+    };
+  }, [corsBlobSrc]);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    setZoom(1);
+    setOffset({ x: 0, y: 0 });
+    setCropError(null);
+    setIsApplying(false);
+    corsAttemptedSrcRef.current = null;
+    syncDimensionsFromImg(imgRef.current, effectiveSrc);
+  }, [isOpen, imageSrc, effectiveSrc, syncDimensionsFromImg]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -60,12 +168,12 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Compute cover-fit base dimensions inside the preview frame so any image (and exact 512x800) fills cleanly at 100% zoom
-  const getBaseDisplaySize = () => {
-    if (!naturalSize || naturalSize.width === 0 || naturalSize.height === 0) {
+  // Compute cover-fit base dimensions inside the preview frame so any image fills cleanly at 100% zoom
+  const getBaseDisplaySize = (dims: { width: number; height: number } | null) => {
+    if (!dims || dims.width === 0 || dims.height === 0) {
       return { width: previewBoxWidth, height: previewBoxHeight };
     }
-    const imgAspect = naturalSize.width / naturalSize.height;
+    const imgAspect = dims.width / dims.height;
     if (imgAspect > aspectRatio) {
       const height = previewBoxHeight;
       return { width: height * imgAspect, height };
@@ -74,7 +182,42 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     return { width, height: width / imgAspect };
   };
 
-  const baseSize = getBaseDisplaySize();
+  const baseSize = getBaseDisplaySize(naturalSize);
+
+  const handleImgRef = (node: HTMLImageElement | null) => {
+    imgRef.current = node;
+    if (node && isOpen) {
+      syncDimensionsFromImg(node, effectiveSrc);
+    }
+  };
+
+  const handleImgError = async () => {
+    const isRemoteHttp = /^https?:\/\//i.test(imageSrc);
+    if (isRemoteHttp && corsAttemptedSrcRef.current !== imageSrc) {
+      corsAttemptedSrcRef.current = imageSrc;
+      try {
+        const response = await fetch(imageSrc, { mode: 'cors', cache: 'reload' });
+        if (response.ok) {
+          const blob = await response.blob();
+          if (blob.size > 0) {
+            const blobUrl = URL.createObjectURL(blob);
+            setCorsBlobSrc({ originalSrc: imageSrc, blobUrl });
+            setCropError(null);
+            return;
+          }
+        }
+      } catch {
+        // fall through to cropError below
+      }
+    }
+
+    setLoadedImage(null);
+    setCropError(
+      language === 'id'
+        ? 'Gagal memuat gambar untuk dipotong.'
+        : 'Failed to load image for cropping.'
+    );
+  };
 
   const handleMouseDown = (e: React.MouseEvent) => {
     setIsDragging(true);
@@ -118,9 +261,25 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     setIsDragging(false);
   };
 
-  const handleApply = () => {
+  const domImgReady = Boolean(
+    imgRef.current &&
+      imgRef.current.complete &&
+      imgRef.current.naturalWidth > 0 &&
+      imgRef.current.naturalHeight > 0
+  );
+  const canApplyCrop = Boolean((naturalSize || domImgReady) && !cropError && !isApplying);
+
+  const handleApply = async () => {
     const img = imgRef.current;
-    if (!img || !img.complete || img.naturalWidth === 0 || !naturalSize) return;
+    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0 || isApplying) {
+      return;
+    }
+
+    const activeDims = naturalSize || {
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    };
+    const effectiveBaseSize = getBaseDisplaySize(activeDims);
 
     const targetWidth = outputWidth || 512;
     const targetHeight = outputHeight || Math.round(targetWidth / aspectRatio);
@@ -134,8 +293,8 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     const scaleX = targetWidth / previewBoxWidth;
     const scaleY = targetHeight / previewBoxHeight;
 
-    const renderedWidth = baseSize.width * zoom * scaleX;
-    const renderedHeight = baseSize.height * zoom * scaleY;
+    const renderedWidth = effectiveBaseSize.width * zoom * scaleX;
+    const renderedHeight = effectiveBaseSize.height * zoom * scaleY;
 
     const drawX = offset.x * scaleX + (targetWidth - renderedWidth) / 2;
     const drawY = offset.y * scaleY + (targetHeight - renderedHeight) / 2;
@@ -144,8 +303,9 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     ctx.fillRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(img, drawX, drawY, renderedWidth, renderedHeight);
 
+    setIsApplying(true);
     try {
-      const croppedBase64 = canvas.toDataURL('image/jpeg', 0.92);
+      const croppedBase64 = await canvasToCroppedDataUrl(canvas);
       onApplyCrop(croppedBase64);
     } catch {
       setCropError(
@@ -153,22 +313,27 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
           ? 'Gambar tidak dapat dipotong karena pembatasan lintas-origin. Pilih file baru dari perangkat Anda.'
           : 'This image cannot be re-cropped due to cross-origin restrictions. Please select a file from your device.'
       );
+    } finally {
+      setIsApplying(false);
     }
   };
+
+  const useCorsAttribute =
+    effectiveSrc.startsWith('http://') || effectiveSrc.startsWith('https://');
 
   return (
     <div
       onClick={onCancel}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs overflow-y-auto animate-in fade-in duration-150"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-lg max-h-[92vh] max-h-[92dvh] bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-y-auto flex flex-col"
         role="dialog"
         aria-modal="true"
         aria-labelledby="crop-modal-title"
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-neutral-100 dark:border-neutral-800">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-neutral-100 dark:border-neutral-800 shrink-0">
           <div>
             <h3 id="crop-modal-title" className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
               {language === 'id' ? 'Potong & Atur Posisi Gambar' : 'Crop & Position Image'}
@@ -191,12 +356,13 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
         </div>
 
         {/* Crop Viewport */}
-        <div className="p-6 flex flex-col items-center bg-neutral-950 select-none overflow-hidden">
+        <div className="p-6 flex flex-col items-center bg-neutral-950 select-none overflow-hidden shrink-0">
           <div
-            className="relative overflow-hidden border-2 border-amber-500/80 rounded-md shadow-2xl cursor-grab active:cursor-grabbing bg-neutral-900 flex items-center justify-center"
+            className="relative overflow-hidden border-2 border-amber-500/80 rounded-md shadow-2xl cursor-grab active:cursor-grabbing bg-neutral-900 flex items-center justify-center touch-none max-w-full"
             style={{
               width: `${previewBoxWidth}px`,
               height: `${previewBoxHeight}px`,
+              touchAction: 'none',
             }}
             onMouseDown={handleMouseDown}
             onMouseMove={handleMouseMove}
@@ -220,27 +386,15 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
             </div>
 
             <img
-              ref={imgRef}
-              src={imageSrc}
+              ref={handleImgRef}
+              src={effectiveSrc}
               alt="Crop preview"
-              crossOrigin={imageSrc.startsWith('data:') ? undefined : 'anonymous'}
+              crossOrigin={useCorsAttribute ? 'anonymous' : undefined}
               referrerPolicy="strict-origin-when-cross-origin"
               onLoad={(e) => {
-                const target = e.currentTarget;
-                setCropError(null);
-                setNaturalSize({
-                  width: target.naturalWidth,
-                  height: target.naturalHeight,
-                });
+                syncDimensionsFromImg(e.currentTarget, effectiveSrc);
               }}
-              onError={() => {
-                setNaturalSize(null);
-                setCropError(
-                  language === 'id'
-                    ? 'Gagal memuat gambar untuk dipotong.'
-                    : 'Failed to load image for cropping.'
-                );
-              }}
+              onError={handleImgError}
               className="max-w-none pointer-events-none transition-transform duration-75"
               style={{
                 width: `${baseSize.width}px`,
@@ -262,7 +416,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
         </div>
 
         {/* Controls Toolbar */}
-        <div className="p-5 border-t border-neutral-100 dark:border-neutral-800 space-y-4">
+        <div className="p-5 border-t border-neutral-100 dark:border-neutral-800 space-y-4 shrink-0">
           <div className="flex items-center gap-3">
             <ZoomOut className="w-4 h-4 text-neutral-400 shrink-0" />
             <input
@@ -305,7 +459,7 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
               <button
                 type="button"
                 onClick={handleApply}
-                disabled={!naturalSize || Boolean(cropError)}
+                disabled={!canApplyCrop}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-neutral-900 dark:bg-neutral-100 dark:text-neutral-900 rounded-lg hover:bg-neutral-800 shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Check className="w-3.5 h-3.5" />

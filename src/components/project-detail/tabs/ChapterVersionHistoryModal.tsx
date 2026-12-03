@@ -298,7 +298,7 @@ export const ChapterVersionHistoryModal: React.FC<ChapterVersionHistoryModalProp
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-5xl h-[88vh] bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-5xl h-[88vh] h-[88dvh] bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 rounded-xl shadow-2xl overflow-hidden flex flex-col"
         role="dialog"
         aria-modal="true"
         aria-label={t('history.title')}
